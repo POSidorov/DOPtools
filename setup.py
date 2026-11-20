@@ -17,72 +17,13 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with this program; if not, see <https://www.gnu.org/licenses/>.
 #
-from pathlib import Path
+"""
+Compatibility shim for tools that still call ``setup.py`` directly.
 
-from setuptools import find_packages, setup
+All package metadata (version, dependencies, console scripts, classifiers)
+lives in ``pyproject.toml``. Do not add metadata here: when ``pyproject.toml``
+has a ``[project]`` table, setuptools ignores it.
+"""
+from setuptools import setup
 
-version = "1.3.9"
-
-setup(
-    name="doptools",
-    version=version,
-    packages=find_packages(),
-    url="https://github.com/POSidorov/DOPtools",
-    license="LGPLv3",
-    author="Dr. Pavel Sidorov",
-    author_email="pavel.o.sidorov@gmail.com",
-    python_requires=">=3.9.0",
-    install_requires=[
-        "pandas>=2.1",
-        "numpy>=1.25",
-        "scipy>=1.7",
-        "matplotlib>=3.4",
-        "tqdm>=4.66.3",
-        "scikit-learn>=1.5",
-        "ipython>=7.22",
-        "chython>=1.78",
-        "rdkit>=2023.09.02",
-        "optuna>=3.5",
-        "xgboost>=2.0",
-        "timeout-decorator==0.5",
-        "xlwt>=1.3",
-        "xlrd>=2.0",
-        "openpyxl>=3.1",
-        "pillow>=11.2.1",
-    ],
-    description=(
-        "A package for calculation of molecular descriptors in Scikit-Learn "
-        "compatible way and model optimization"
-    ),
-    long_description=(Path(__file__).parent / "README.rst")
-    .open(encoding="utf-8")
-    .read(),
-    entry_points={
-        "console_scripts": [
-            "launch_preparer = doptools.cli.launch_preparer:launch_preparer",
-            "launch_optimizer = doptools.cli.launch_optimizer:launch_optimizer",
-            "plotter = doptools.cli.plotter:plotter",
-            "rebuilder = doptools.cli.rebuilder:rebuilder",
-            # Back compatibility - commands with .py
-            "launch_preparer.py = doptools.cli.launch_preparer:launch_preparer",
-            "launch_optimizer.py = doptools.cli.launch_optimizer:launch_optimizer",
-            "plotter.py = doptools.cli.plotter:plotter",
-            "rebuilder.py = doptools.cli.rebuilder:rebuilder",
-        ],
-    },
-    classifiers=[
-        "Environment :: Plugins",
-        "Intended Audience :: Science/Research",
-        "Intended Audience :: Developers",
-        "Topic :: Scientific/Engineering :: Chemistry",
-        "Topic :: Software Development :: Libraries :: Python Modules",
-        "License :: OSI Approved :: GNU Lesser General Public License v3 or later "
-        "(LGPLv3+)",
-        "Operating System :: OS Independent",
-        "Programming Language :: Python",
-        "Programming Language :: Python :: 3",
-        "Programming Language :: Python :: 3.9",
-        "Programming Language :: Python :: 3.10",
-        "Programming Language :: Python :: 3.11",
-    ],
-)
+setup()

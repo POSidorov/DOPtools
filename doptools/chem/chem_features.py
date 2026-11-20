@@ -42,7 +42,7 @@ from sklearn.base import BaseEstimator, TransformerMixin
 from tqdm import tqdm
 
 # from mordred import Calculator, descriptors
-from doptools.chem.utils import _add_stereo_substructure
+from doptools.chem.utils import ReactionStereo
 
 RDLogger.DisableLog("rdApp.*")
 
@@ -172,6 +172,49 @@ class ChythonCircus(DescriptorCalculator, BaseEstimator, TransformerMixin):
             all_params += ["BS"]
         self._short_name = "-".join(all_params)
 
+    def _prepare(
+        self, x: Union[MoleculeContainer, CGRContainer, ReactionContainer, str]
+    ) -> Tuple[Union[MoleculeContainer, CGRContainer], Optional[ReactionContainer]]:
+        """Parses SMILES if needed; composes reactions into CGRs."""
+        if self.fmt == "smiles":
+            x = smiles(x)
+        if isinstance(x, ReactionContainer):
+            return x.compose(), x
+        return x, None
+
+    def _fragments(
+        self, mol: Union[MoleculeContainer, CGRContainer]
+    ) -> Iterable[Tuple[frozenset, Any]]:
+        """
+        Yields ``(atom numbers, substructure)`` for every center (atom, or bond
+        if ``on_bond``) and every radius from ``lower`` to ``upper``, in a fixed
+        order (radius first) that defines the feature order.
+        """
+        if self.on_bond:
+            centers = [(n, m) for n, m, _ in mol.bonds()]
+        else:
+            centers = [(n,) for n, _ in mol.atoms()]
+        for length in range(self.lower, self.upper + 1):
+            for center in centers:
+                # deep is the radius of the neighborhood sphere in bonds
+                sub = mol.augmented_substructure(center, deep=length)
+                yield frozenset(n for n, _ in sub.atoms()), sub
+
+    def _names(self, sub: Any, stereo: Optional[ReactionStereo]) -> List[str]:
+        """Feature name(s) of one substructure, depending on ``keep_stereo``."""
+        if stereo is None or self.keep_stereo == "no":
+            return [str(sub)]
+        annotated = stereo.annotate(sub)
+        if self.keep_stereo == "yes":
+            return [annotated]
+        plain = str(sub)  # "both"
+        return [plain] if annotated == plain else [plain, annotated]
+
+    def _stereo(self, reaction: Optional[ReactionContainer]) -> Optional[ReactionStereo]:
+        if reaction is None or self.keep_stereo == "no":
+            return None
+        return ReactionStereo(reaction)
+
     def fit(
         self,
         X: Iterable[Union[MoleculeContainer, CGRContainer, ReactionContainer, str]],
@@ -189,57 +232,17 @@ class ChythonCircus(DescriptorCalculator, BaseEstimator, TransformerMixin):
             doesn't change the function at all.
         :type y: None
         """
-        self.feature_names = []
-        for i, mol in enumerate(X):
-            reac = None
-            if self.fmt == "smiles":
-                mol = smiles(mol)
-            mol = cast(Union[MoleculeContainer, CGRContainer, ReactionContainer], mol)
-            mol = cast(Union[MoleculeContainer, CGRContainer, ReactionContainer], mol)
-            if isinstance(mol, ReactionContainer):
-                reac = mol
-                mol = reac.compose()
-            for length in range(self.lower, self.upper + 1):
-                if not self.on_bond:
-                    for atom in mol._atoms:
-                        # deep is the radius of the neighborhood sphere in bonds
-                        sub = mol.augmented_substructure([atom], deep=length)
-                        sub_smiles = str(sub)
-                        if self.keep_stereo == "yes" and isinstance(mol, CGRContainer):
-                            sub_smiles = _add_stereo_substructure(sub, reac)
-                        if sub_smiles not in self.feature_names:
-                            # if dynamic_only is on, skip all non-dynamic fragments
-                            if self.only_dynamic and ">" not in sub_smiles:
-                                continue
-                            self.feature_names.append(sub_smiles)
-                        if self.keep_stereo == "both" and isinstance(mol, CGRContainer):
-                            sub_smiles = _add_stereo_substructure(sub, reac)
-                            if sub_smiles not in self.feature_names:
-                                # if dynamic_only is on, skip all non-dynamic fragments
-                                if self.only_dynamic and ">" not in sub_smiles:
-                                    continue
-                                self.feature_names.append(sub_smiles)
-                else:
-                    for bond in mol.bonds():
-                        # deep is the radius of the neighborhood sphere in bonds
-                        sub = mol.augmented_substructure(
-                            [bond[0], bond[1]], deep=length
-                        )
-                        sub_smiles = str(sub)
-                        if self.keep_stereo == "yes" and isinstance(mol, CGRContainer):
-                            sub_smiles = _add_stereo_substructure(sub, reac)
-                        if sub_smiles not in self.feature_names:
-                            # if dynamic_only is on, skip all non-dynamic fragments
-                            if self.only_dynamic and ">" not in sub_smiles:
-                                continue
-                            self.feature_names.append(sub_smiles)
-                        if self.keep_stereo == "both" and isinstance(mol, CGRContainer):
-                            sub_smiles = _add_stereo_substructure(sub, reac)
-                            if sub_smiles not in self.feature_names:
-                                # if dynamic_only is on, skip all non-dynamic fragments
-                                if self.only_dynamic and ">" not in sub_smiles:
-                                    continue
-                                self.feature_names.append(sub_smiles)
+        names: Dict[str, None] = {}  # insertion-ordered set
+        for x in X:
+            mol, reaction = self._prepare(x)
+            stereo = self._stereo(reaction)
+            for _, sub in self._fragments(mol):
+                for name in self._names(sub, stereo):
+                    # if only_dynamic is on, skip all non-dynamic fragments
+                    if self.only_dynamic and ">" not in name:
+                        continue
+                    names.setdefault(name)
+        self.feature_names = list(names)
         return self
 
     def transform(
@@ -251,6 +254,11 @@ class ChythonCircus(DescriptorCalculator, BaseEstimator, TransformerMixin):
         Transforms the given array of molecules/CGRs to a data frame
         with features and their values.
 
+        A substructure is counted once per distinct set of atoms: the same
+        atoms reached from different centers or radii are one occurrence, not
+        several. Two different groups of atoms forming the same fragment are
+        two occurrences.
+
         :param X: the array/list/... of molecules/CGRs to transform to feature table
             using trained feature list.
         :type X: array-like, [MoleculeContainers, CGRContainers]
@@ -259,73 +267,24 @@ class ChythonCircus(DescriptorCalculator, BaseEstimator, TransformerMixin):
             doesn't change the function at all.
         :type y: None
         """
-        table = pd.DataFrame(columns=self.feature_names)
-        for i, mol in enumerate(X):
-            visited_substructures: List[set[int]] = []
-            reac = None
-            if self.fmt == "smiles":
-                mol = smiles(mol)
-            mol = cast(Union[MoleculeContainer, CGRContainer, ReactionContainer], mol)
-            mol = cast(Union[MoleculeContainer, CGRContainer, ReactionContainer], mol)
-            if isinstance(mol, ReactionContainer):
-                reac = mol
-                mol = reac.compose()
-            table.loc[len(table)] = 0
-            for length in range(self.lower, self.upper + 1):
-                if not self.on_bond:
-                    for atom in mol._atoms:
-                        # deep is the radius of the neighborhood sphere in bonds
-                        sub = mol.augmented_substructure([atom], deep=length)
-                        sub_set = set(
-                            [
-                                a
-                                for a in mol.augmented_substructure(
-                                    [atom], deep=length
-                                )._atoms.keys()
-                            ]
-                        )
-                        sub_smiles = str(sub)
-                        if self.keep_stereo == "yes" and isinstance(mol, CGRContainer):
-                            sub_smiles = _add_stereo_substructure(sub, reac)
-                        if (
-                            sub_smiles in self.feature_names
-                            and sub_set not in visited_substructures
-                        ):
-                            visited_substructures.append(sub_set)
-                            table.iloc[i, self.feature_names.index(sub_smiles)] += 1
-                        if self.keep_stereo == "both" and isinstance(mol, CGRContainer):
-                            sub_smiles = _add_stereo_substructure(sub, reac)
-                            if sub_smiles in self.feature_names:
-                                table.iloc[i, self.feature_names.index(sub_smiles)] += 1
-
-                else:
-                    for bond in mol.bonds():
-                        # deep is the radius of the neighborhood sphere in bonds
-                        sub = mol.augmented_substructure(
-                            [bond[0], bond[1]], deep=length
-                        )
-                        sub_set = set(
-                            [
-                                a
-                                for a in mol.augmented_substructure(
-                                    [bond[0], bond[1]], deep=length
-                                )._atoms.keys()
-                            ]
-                        )
-                        sub_smiles = str(sub)
-                        if self.keep_stereo == "yes" and isinstance(mol, CGRContainer):
-                            sub_smiles = _add_stereo_substructure(sub, reac)
-                        if (
-                            sub_smiles in self.feature_names
-                            and sub_set not in visited_substructures
-                        ):
-                            visited_substructures.append(sub_set)
-                            table.iloc[i, self.feature_names.index(sub_smiles)] += 1
-                        if self.keep_stereo == "both" and isinstance(mol, CGRContainer):
-                            sub_smiles = _add_stereo_substructure(sub, reac)
-                            if sub_smiles in self.feature_names:
-                                table.iloc[i, self.feature_names.index(sub_smiles)] += 1
-        return table
+        index = {name: j for j, name in enumerate(self.feature_names)}
+        rows: List[np.ndarray] = []
+        for x in X:
+            mol, reaction = self._prepare(x)
+            stereo = self._stereo(reaction)
+            counts = np.zeros(len(index), dtype=np.int64)
+            visited: set = set()
+            for atoms, sub in self._fragments(mol):
+                if atoms in visited:
+                    continue
+                visited.add(atoms)
+                for name in self._names(sub, stereo):
+                    j = index.get(name)
+                    if j is not None:
+                        counts[j] += 1
+            rows.append(counts)
+        table = np.vstack(rows) if rows else np.zeros((0, len(index)), np.int64)
+        return pd.DataFrame(table, columns=self.feature_names)
 
 
 class ChythonLinear(DescriptorCalculator, BaseEstimator, TransformerMixin):
@@ -934,8 +893,10 @@ class ChythonCircusNonhash(BaseEstimator, TransformerMixin):
     of the feature is the number of occurrence of such substructure in
     the given molecule.
 
-    OLD IMPLEMENTATION!!! This is the old implementation and requires
-    quite a long time to perform.
+    .. deprecated::
+        This is the old implementation and requires quite a long time to
+        perform. It is kept for existing code and may be removed in a future
+        version; use :class:`ChythonCircus` instead.
 
     The parameters of the augmentor are the lower and the upper limits
     of the radius. By default, both are set to 0, which means only the
@@ -970,6 +931,12 @@ class ChythonCircusNonhash(BaseEstimator, TransformerMixin):
         'smiles' for strings).
         :type fmt: str
         """
+        warn(
+            "ChythonCircusNonhash is deprecated and may be removed in a future "
+            "version of DOPTools; use ChythonCircus instead.",
+            FutureWarning,
+            stacklevel=2,
+        )
         self.feature_names: List[str] = []
         self.features: List[Any] = []
         self.lower: int = lower

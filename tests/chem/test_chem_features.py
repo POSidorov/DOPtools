@@ -143,3 +143,35 @@ def test_complex_fragmentor_combines_structure_and_numeric(
     )
 
     pdt.assert_frame_equal(result.reset_index(drop=True), expected, check_dtype=False)
+
+
+def test_circus_counts_each_atom_set_once() -> None:
+    """The same atoms reached from different centers/radii count once."""
+    # Propane: "CC" comes from two different atom pairs -> 2 occurrences.
+    # Atom 2 at radius 1 and atoms 1/3 at radius 2 all cover {1, 2, 3} -> 1.
+    calc = ChythonCircus(0, 2, fmt="smiles").fit(["CCC"])
+    counts = calc.transform(["CCC"]).iloc[0]
+    assert counts["C"] == 3
+    assert counts["CC"] == 2
+    assert counts["CCC"] == 1
+
+
+def test_circus_counts_each_atom_set_once_on_bonds() -> None:
+    # Ethane on bonds: radius 0 and radius 1 of the only bond are both {1, 2}.
+    calc = ChythonCircus(0, 1, on_bond=True, fmt="smiles").fit(["CC"])
+    assert calc.transform(["CC"]).iloc[0].to_dict() == {"CC": 1}
+
+
+def test_circus_transform_unknown_and_empty() -> None:
+    calc = ChythonCircus(0, 1, fmt="smiles").fit(["CCO"])
+    result = calc.transform(["N#N"])  # no known fragment
+    assert list(result.columns) == calc.feature_names
+    assert (result.to_numpy() == 0).all()
+    assert calc.transform([]).shape == (0, len(calc.feature_names))
+
+
+def test_chython_circus_nonhash_is_deprecated() -> None:
+    from doptools.chem.chem_features import ChythonCircusNonhash
+
+    with pytest.warns(FutureWarning, match="deprecated"):
+        ChythonCircusNonhash(0, 1)

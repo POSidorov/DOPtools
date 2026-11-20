@@ -42,6 +42,7 @@ from doptools.chem.chem_features import (
     ChythonLinear,
     ComplexFragmentor,
 )
+from doptools.chem.utils import strip_stereo
 
 supported_fragmentors = (ChythonCircusNonhash, ChythonCircus, ChythonLinear)
 
@@ -128,6 +129,75 @@ class ColorAtom:
             if self.colormap is None:
                 self.colormap = PiYG
 
+    # Largest increase of a fragment count tried when looking for the change
+    # that flips a classifier's prediction.
+    MAX_INCREASE = 100
+
+    def _is_structural(self, descriptor: str) -> bool:
+        if not self.complex:
+            return True
+        return descriptor.split("::", 1)[0] in self.structure_cols
+
+    def _descriptor_weights(self, descriptor_vector: DataFrame) -> np.ndarray:
+        """
+        Weight of every descriptor for the given (single row) descriptor vector.
+
+        Regression: the change of the prediction when one occurrence of the
+        fragment is removed (true prediction - new prediction).
+
+        Classification: 1 / (smallest change of the fragment count, down to 0 or
+        up by at most ``MAX_INCREASE``, that changes the predicted class); 0 if
+        no such change exists.
+
+        Only fragments present in the molecule (count > 0) and, for a
+        ComplexFragmentor, only structural descriptors get a weight.
+        """
+        values = descriptor_vector.to_numpy(dtype=float)[0]
+        weights = np.zeros(len(values))
+        present = [
+            j
+            for j, d in enumerate(self.descriptors)
+            if values[j] > 0 and self._is_structural(d)
+        ]
+        if not present:
+            return weights
+        columns = descriptor_vector.columns
+        true_prediction = self.model.predict(descriptor_vector)[0]
+
+        if self.model_type == "R":
+            rows = np.repeat(values[None, :], len(present), axis=0)
+            rows[np.arange(len(present)), present] -= 1
+            new_predictions = self.model.predict(pd.DataFrame(rows, columns=columns))
+            weights[present] = true_prediction - new_predictions
+            return weights
+
+        for j in present:
+            count = int(values[j])
+            candidates = np.array(
+                list(range(count - 1, -1, -1))
+                + list(range(count + 1, count + self.MAX_INCREASE + 1))
+            )
+            rows = np.repeat(values[None, :], len(candidates), axis=0)
+            rows[:, j] = candidates
+            flipped = (
+                self.model.predict(pd.DataFrame(rows, columns=columns))
+                != true_prediction
+            )
+            if flipped.any():
+                weights[j] = 1.0 / np.abs(candidates[flipped] - count).min()
+        return weights
+
+    def _fragment_atoms(self, target, fragment: str) -> set:
+        """Atoms of ``target`` (molecule or reaction) covered by the fragment."""
+        fragment = strip_stereo(fragment)
+        if "*" in fragment:
+            fragment = self._aromatize(fragment)
+        if isinstance(target, ReactionContainer):
+            mappings = self._frag2cgr(fragment).get_mapping(target.compose())
+        else:
+            mappings = smiles(fragment).get_mapping(target)
+        return set(itertools.chain.from_iterable(m.values() for m in mappings))
+
     def calculate_atom_contributions(self, mol) -> dict:
         """Calculates the atom contribution with the partial derivative approach for the given molecule.
         If the fragmentor is an object of ComplexFragmentor class, a dataframe with the columns required
@@ -144,168 +214,32 @@ class ColorAtom:
         atom_weights: Dict[MoleculeContainer: Dict[int:float]]
             dictionary in form {Molecule: {atom1:weight1, atom2:weight2, ...}}
         """
+        targets = [mol[m] for m in self.structure_cols] if self.complex else [mol]
         atom_weights = {}
-        if self.complex:
-            for m in self.structure_cols:
-                if isinstance(mol[m], ReactionContainer):
-                    atom_weights[mol[m]] = {
-                        i[0]: 0 for react in mol[m].molecules() for i in react.atoms()
-                    }
-                else:
-                    atom_weights[mol[m]] = {i[0]: 0 for i in mol[m].atoms()}
-        else:
-            if isinstance(mol, ReactionContainer):
-                atom_weights[mol] = {
-                    i[0]: 0 for react in mol.molecules() for i in react.atoms()
+        for t in targets:
+            if isinstance(t, ReactionContainer):
+                atom_weights[t] = {
+                    i[0]: 0 for react in t.molecules() for i in react.atoms()
                 }
             else:
-                atom_weights = {mol: {i[0]: 0 for i in mol.atoms()}}
+                atom_weights[t] = {i[0]: 0 for i in t.atoms()}
+
         if not isinstance(mol, Series):
             descriptor_vector = self.fragmentor.transform([mol])
         else:
             descriptor_vector = self.fragmentor.transform(mol)
-        if self.model_type == "R":
-            true_prediction = self.model.predict(descriptor_vector)[0]
-            for i, d in enumerate(self.descriptors):
-                new_line = descriptor_vector.copy()
-                if new_line.iloc[0, i] > 0:
-                    new_line.at[0, d] -= 1
-                new_prediction = self.model.predict(new_line)[0]
-                w = true_prediction - new_prediction
 
-                if w != 0:
-                    # if self.isida_like:
-                    #    d = self._isida2cgrtools(d)
-                    #    participating_atoms = self._full_mapping_from_descriptor(mol, d)
-                    # else:
-                    if "*" in d:
-                        d = self._aromatize(d)
-                    if self.complex:
-                        mol_name, frag_smiles = d.split("::")
-                        if mol_name not in self.structure_cols:
-                            continue
-                        if isinstance(mol[mol_name], ReactionContainer):
-                            react_cgr = mol[mol_name].compose()
-                            frag_cgr = self._frag2cgr(frag_smiles)
-                            participating_atoms = [
-                                list(i.values())
-                                for i in frag_cgr.get_mapping(react_cgr)
-                            ]
-                        else:
-                            participating_atoms = [
-                                list(i.values())
-                                for i in smiles(frag_smiles).get_mapping(mol[mol_name])
-                            ]
-                        participating_atoms = set(
-                            list(itertools.chain.from_iterable(participating_atoms))
-                        )
-                        for a in participating_atoms:
-                            atom_weights[mol[mol_name]][a] += w
-                    else:
-                        if isinstance(mol, ReactionContainer):
-                            react_cgr = mol.compose()
-                            frag_cgr = self._frag2cgr(d)
-                            participating_atoms = [
-                                list(i.values())
-                                for i in frag_cgr.get_mapping(react_cgr)
-                            ]
-                        else:
-                            participating_atoms = [
-                                list(i.values()) for i in smiles(d).get_mapping(mol)
-                            ]
-                        participating_atoms = set(
-                            list(itertools.chain.from_iterable(participating_atoms))
-                        )
-                        for a in participating_atoms:
-                            atom_weights[mol][a] += w
-        elif self.model_type == "C":
-            true_prediction = self.model.predict(descriptor_vector)[0]
-            new_prediction = true_prediction
-            for i, d in enumerate(self.descriptors):
-                if descriptor_vector.iloc[0, i] > 0:
-                    new_line = descriptor_vector.copy()
-                    new_line.at[0, d] = 0
-                    if self.model.predict(new_line)[0] == true_prediction:
-                        w1_low = 500
-                    else:
-                        new_line = descriptor_vector.copy()
-                        w1_low = 0
-                        w1_high = new_line.iloc[0, i]
-                        while w1_low != w1_high:
-                            mid = (w1_low + w1_high) // 2
-                            if w2_high - w2_low == 1:
-                                mid = w2_high
-                            new_line.at[0, d] = mid
-                            new_prediction = self.model.predict(new_line)
-                            if new_prediction == true_prediction:
-                                w1_low = mid
-                            else:
-                                w1_high = mid
-
-                    new_line = descriptor_vector.copy()
-                    w2_low = new_line.iloc[0, i]
-                    w2_high = new_line.iloc[0, i] + 100
-
-                    while w2_low != w2_high:
-                        mid = (w2_low + w2_high) // 2
-                        if w2_high - w2_low == 1:
-                            mid = w2_high
-                        new_line.at[0, d] = mid
-                        new_prediction = self.model.predict(new_line)
-                        if new_prediction == true_prediction:
-                            w2_low = mid
-                        else:
-                            w2_high = mid
-
-                    w = 1.0 / min(w1_low, w2_low)
-                else:
-                    w = 0
-
-                if w != 0:
-                    # if self.isida_like:
-                    #    d = self._isida2cgrtools(d)
-                    #    participating_atoms = self._full_mapping_from_descriptor(mol, d)
-                    # else:
-                    if "*" in d:
-                        d = self._aromatize(d)
-                    if self.complex:
-                        mol_name, frag_smiles = d.split("::")
-                        if mol_name not in self.structure_cols:
-                            continue
-                        if isinstance(mol[mol_name], ReactionContainer):
-                            react_cgr = mol[mol_name].compose()
-                            frag_cgr = self._frag2cgr(frag_smiles)
-                            participating_atoms = [
-                                list(i.values())
-                                for i in frag_cgr.get_mapping(react_cgr)
-                            ]
-                        else:
-                            participating_atoms = [
-                                list(i.values())
-                                for i in smiles(frag_smiles).get_mapping(mol[mol_name])
-                            ]
-                        participating_atoms = set(
-                            list(itertools.chain.from_iterable(participating_atoms))
-                        )
-                        for a in participating_atoms:
-                            atom_weights[mol[mol_name]][a] += w
-                    else:
-                        if isinstance(mol, ReactionContainer):
-                            react_cgr = mol.compose()
-                            frag_cgr = self._frag2cgr(d)
-                            participating_atoms = [
-                                list(i.values())
-                                for i in frag_cgr.get_mapping(react_cgr)
-                            ]
-                        else:
-                            participating_atoms = [
-                                list(i.values()) for i in smiles(d).get_mapping(mol)
-                            ]
-                        participating_atoms = set(
-                            list(itertools.chain.from_iterable(participating_atoms))
-                        )
-                        for a in participating_atoms:
-                            atom_weights[mol][a] += w
+        weights = self._descriptor_weights(descriptor_vector)
+        for d, w in zip(self.descriptors, weights):
+            if w == 0:
+                continue
+            if self.complex:
+                mol_name, fragment = d.split("::", 1)
+                target = mol[mol_name]
+            else:
+                fragment, target = d, mol
+            for a in self._fragment_atoms(target, fragment):
+                atom_weights[target][a] += w
         return atom_weights
 
     def output_html(
@@ -470,7 +404,7 @@ class ColorAtom:
             )
             if self.model_type == "C":
                 max_value = np.max(numerical_contributions)
-                min_value = np.max(numerical_contributions)
+                min_value = np.min(numerical_contributions)
             else:  # R
                 max_value = np.max(np.abs(numerical_contributions))
                 min_value = -max_value

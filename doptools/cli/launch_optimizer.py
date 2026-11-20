@@ -108,7 +108,9 @@ def launch_optimizer() -> None:
         type=int,
         default=60,
         help=(
-            "Timeout in sec. If a trial takes longer it will be killed. Default = 60."
+            "Timeout in sec. If a trial takes longer, its worker process is killed "
+            "and the trial is recorded as pruned. 0 disables the timeout. "
+            "Default = 60."
         ),
     )
 
@@ -118,8 +120,9 @@ def launch_optimizer() -> None:
         type=int,
         default=1,
         help=(
-            "Number of processes that will be launched in parallel during the "
-            "optimization. Default = 1."
+            "Number of worker processes evaluating trials in parallel. Each "
+            "attempt is logged to trials.jsonl in the output directory as soon "
+            "as it finishes. Default = 1."
         ),
     )
     parser.add_argument(

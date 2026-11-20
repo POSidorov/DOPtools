@@ -16,124 +16,75 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with this program; if not, see <https://www.gnu.org/licenses/>.
 
+"""
+Stereo annotation of CGR fragments (chython >= 2).
 
-def _gather_ct_stereos(reaction):
-    res = {}
-    for r in reaction.reactants:
-        if r._cis_trans_stereo:
-            res.update([(k, (v, "r")) for k, v in r._cis_trans_stereo.items()])
-    for p in reaction.products:
-        if p._cis_trans_stereo:
-            res.update([(k, (v, "p")) for k, v in p._cis_trans_stereo.items()])
-    for k in res.keys():
-        if (
-            k in r._cis_trans_stereo
-            and k in p._cis_trans_stereo
-            and r._cis_trans_stereo[k] == p._cis_trans_stereo[k]
-        ):
-            res.pop(k)
-    return res
+A CGR built by ``ReactionContainer.compose()`` carries no stereo. To keep the
+stereo information of a reaction in a CGR fragment, the fragment's atoms are
+cut out of each reactant and product molecule, and those sub-molecules are
+written with chython's canonical SMILES writer, which keeps a stereo mark only
+if the atom or bond is still stereogenic inside the fragment. The annotated
+fragment name is::
 
+    <CGR fragment SMILES>|<reactant-side SMILES>>><product-side SMILES>
 
-def _gather_rs_stereos(reaction):
-    res = {}
-    for r in reaction.reactants:
-        if r._atoms_stereo:
-            res.update([(k, (v, "r")) for k, v in r._atoms_stereo.items()])
-    for p in reaction.products:
-        if p._atoms_stereo:
-            res.update([(k, (v, "p")) for k, v in p._atoms_stereo.items()])
-    return res
+e.g. ``CC(C)([.>-][O->0])[->.][Br0>-]|CC[C@H](C)Br.[OH-]>>CC[C@@H](C)O.[Br-]``.
+Several molecules on one side are joined by "." in sorted order. Fragments
+without stereo on either side keep their plain CGR SMILES.
+"""
+
+from typing import Any, Set
+
+STEREO_SEPARATOR = "|"
+_STEREO_MARKS = ("@", "/", "\\")
 
 
-def _pos_in_string(cgr, cgr_string, number):
-    index1 = 0
-    order = 0
-    atom_number = cgr.smiles_atoms_order[order]
-    while order <= cgr.smiles_atoms_order.index(number):
-        atom_symbol = cgr._atoms[atom_number].atomic_symbol
-        index2 = cgr_string.index(atom_symbol, index1, len(cgr_string))
-        if index2 == index1:
-            index1 += 1
-        else:
-            index1 = index2 + 1
-        order += 1
-        atom_number = cgr.smiles_atoms_order[order]
-    return index1
+class ReactionStereo:
+    """Annotates CGR fragments of one reaction with its stereo information."""
+
+    def __init__(self, reaction: Any) -> None:
+        self.sides = (list(reaction.reactants), list(reaction.products))
+        # Atoms taking part in any stereo element, on either side: fragments
+        # not touching them cannot carry stereo, so they are skipped quickly.
+        self.stereo_atoms: Set[int] = set()
+        for mols in self.sides:
+            for mol in mols:
+                for n, atom in mol.atoms():
+                    if atom.stereo is not None:
+                        self.stereo_atoms.add(n)
+                for n, m, bond in mol.bonds():
+                    if bond.stereo is not None:
+                        self.stereo_atoms.update((n, m))
+
+    def annotate(self, substructure: Any) -> str:
+        """Returns the fragment name, with the stereo suffix if any."""
+        plain = str(substructure)
+        atoms = [n for n, _ in substructure.atoms()]
+        if self.stereo_atoms.isdisjoint(atoms):
+            return plain
+        sides = []
+        for mols in self.sides:
+            parts = []
+            for mol in mols:
+                keep = [n for n in atoms if mol.has_atom(n)]
+                if keep:
+                    parts.append(str(mol.substructure(keep)))
+            sides.append(".".join(sorted(parts)))
+        if not any(mark in side for side in sides for mark in _STEREO_MARKS):
+            return plain
+        return plain + STEREO_SEPARATOR + ">>".join(sides)
 
 
-def _pos_in_string_atom(cgr, cgr_string, number):
-    index1 = 0
-    order = 0
-    atom_number = cgr.smiles_atoms_order[order]
-    while order <= cgr.smiles_atoms_order.index(number):
-        atom_symbol = cgr._atoms[atom_number].atomic_symbol
-        index2 = cgr_string.index(atom_symbol, index1, len(cgr_string))
-        if index2 == index1:
-            index1 += 1
-        else:
-            index1 = index2 + 1
-        order += 1
-        if order < len(cgr.smiles_atoms_order):
-            atom_number = cgr.smiles_atoms_order[order]
-    return index1 - 1
+def _add_stereo_substructure(substructure: Any, reaction: Any) -> str:
+    """Stereo-annotated name of a CGR fragment of ``reaction``."""
+    if reaction is None:
+        return str(substructure)
+    return ReactionStereo(reaction).annotate(substructure)
 
 
-def _add_stereo_substructure(substructure, reaction):
-    cts = _gather_ct_stereos(reaction)
-    rss = _gather_rs_stereos(reaction)
-    cgr_smiles = str(substructure)
-    new_smiles = cgr_smiles
-    for atoms, stereo in cts.items():
-        if atoms[0] in substructure._atoms and atoms[1] in substructure._atoms:
-            if (
-                len(substructure.int_adjacency[atoms[0]]) > 1
-                and len(substructure.int_adjacency[atoms[1]]) > 1
-            ):
-                bond_string = substructure._format_bond(atoms[0], atoms[1], 0)
-                if ">" not in bond_string:
-                    continue
-                index1, index2 = _pos_in_string(
-                    substructure, cgr_smiles, atoms[0]
-                ), _pos_in_string(substructure, cgr_smiles, atoms[1])
-                if stereo[1] == "r":
-                    bond_index = cgr_smiles.index(
-                        "=>", min(index1, index2), max(index1, index2)
-                    )
-                else:
-                    bond_index = (
-                        cgr_smiles.index(">=", min(index1, index2), max(index1, index2))
-                        + 1
-                    )
-                if stereo[0]:
-                    new_smiles = (
-                        cgr_smiles[:bond_index] + "/=\\" + cgr_smiles[bond_index + 1 :]
-                    )
-                else:
-                    new_smiles = (
-                        cgr_smiles[:bond_index] + "/=/" + cgr_smiles[bond_index + 1 :]
-                    )
-    for atoms, stereo in rss.items():
-        if atoms in substructure._atoms:
-            if len(substructure.int_adjacency[atoms]) > 1:
-                atom_string = substructure._format_atom(atoms, 0)
-                index1 = _pos_in_string_atom(substructure, new_smiles, atoms)
-                index2 = index1 + 1
-                if index1 - 1 >= 0 and cgr_smiles[index1 - 1] == "[":
-                    index1 = index1 - 1
-                    index2 = new_smiles.index("]", index1, len(new_smiles))
-                else:
-                    atom_string = "[" + atom_string + "]"
-                if stereo[1] == "r":
-                    if stereo[0]:
-                        atom_string = atom_string.replace("]", "@>*]")
-                    else:
-                        atom_string = atom_string.replace("]", "@@>*]")
-                else:
-                    if stereo[0]:
-                        atom_string = atom_string.replace("]", "*>@]")
-                    else:
-                        atom_string = atom_string.replace("]", "*>@@]")
-                new_smiles = new_smiles[:index1] + atom_string + new_smiles[index2:]
+def strip_stereo(fragment: str) -> str:
+    """Plain CGR SMILES of a (possibly stereo-annotated) fragment name."""
+    return fragment.split(STEREO_SEPARATOR, 1)[0]
 
-    return new_smiles
+
+__all__ = ["ReactionStereo", "strip_stereo"]
