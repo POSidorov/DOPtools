@@ -128,6 +128,56 @@ initial data table without change (pre-computed descriptors).
 
 Output parameters. Be aware that the script will currently skip the separate folder option and will output all descriptors in the same output folder.
 
+"output_fmt" (``-f/--format`` on the command line) can be
+
+* ``svm`` - SVMlight format, the property in the first field of every line;
+* ``csv`` - a dense table, the property in the first column;
+* ``npz`` - a sparse SciPy matrix (``scipy.sparse.save_npz``) of the features
+  alone. The table is never built densely, which is what makes large sets of
+  molecules with many fragment features fit in memory, and the files are a
+  fraction of the size of the dense ones.
+
+Whatever the format, the preparer also writes one ``<property>.structures.csv``
+file per property next to the descriptor folders, with the property and the
+structures of the molecules that have it, one row per descriptor row. It is the
+source of the property for ``npz`` (which stores the features alone), and the
+optimizer reports the structures in it next to the predictions of every trial.
+
+For ``npz`` and ``svm``, whose files hold numbers alone, the names of the
+features are written next to the descriptor file as
+``<property>.<descriptors>.features.csv``: the column number and the name of
+every feature, in column order, so that a descriptor file can be read without
+the pickled calculator. The numbering matches the file it describes, starting
+at 0 for the columns of an ``npz`` matrix and at 1 for the feature indices of
+an ``svm`` file. A ``csv`` descriptor file has the names in its header already,
+so none is written for it.
+
+CircuS speed
+^^^^^^^^^^^^
+
+The cost of CircuS is almost entirely in cutting each fragment out of its
+molecule and canonicalizing it to SMILES, which is also its name. The same
+fragment is usually met many times over in a data set, so ``--standardize
+--cache_fragment_names`` names each distinct fragment once per data set instead
+of once per occurrence, which is several times faster and grows more useful the
+larger the data set.
+
+The option is off by default because the fragments are matched by a hash of
+their structure rather than by their canonical SMILES: in principle two
+different fragments can share a key and be merged into one feature. Check a
+data set once before relying on it::
+
+    from doptools.chem.chem_features import ChythonCircus, verify_name_cache
+
+    clashes = verify_name_cache(ChythonCircus(0, 4, fmt="smiles",
+                                              cache_names=True), molecules)
+
+An empty list means a cached run produces exactly the table a plain run does.
+Anything it reports carries a ``same_structure`` field: ``False`` is a real
+collision, while ``True`` means the two names are one structure that chython
+wrote two ways, which happens when the structures were not standardized and is
+the reason the option asks for ``--standardize``.
+
 
 ComplexFragmentor
 ==================

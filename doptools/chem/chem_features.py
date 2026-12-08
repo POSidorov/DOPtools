@@ -21,7 +21,9 @@ from typing import (
     Any,
     Dict,
     Iterable,
+    Iterator,
     List,
+    NamedTuple,
     Optional,
     Protocol,
     Sequence,
@@ -38,6 +40,7 @@ from pandas import DataFrame
 from rdkit import Chem, RDLogger
 from rdkit.Avalon import pyAvalonTools
 from rdkit.Chem import AllChem
+from scipy.sparse import csr_matrix, hstack as sparse_hstack
 from sklearn.base import BaseEstimator, TransformerMixin
 from tqdm import tqdm
 
@@ -49,6 +52,78 @@ RDLogger.DisableLog("rdApp.*")
 # disabling the mordred tqdm log
 
 tqdm.__init__ = partialmethod(tqdm.__init__, disable=True)
+
+
+#: One row of a feature table as ``{column index: value}``; absent columns
+#: are zero. The calculators build their tables row by row in this form, so
+#: that the same code can produce either a dense data frame or a sparse
+#: matrix without ever holding the dense table in memory.
+SparseRow = Dict[int, Any]
+
+
+def rows_to_array(
+    rows: Iterable[SparseRow], n_features: int, dtype: Any = np.int64
+) -> np.ndarray:
+    """Collects sparse rows into a dense ``(n_rows, n_features)`` array."""
+    out: List[np.ndarray] = []
+    for row in rows:
+        dense = np.zeros(n_features, dtype=dtype)
+        for j, value in row.items():
+            dense[j] = value
+        out.append(dense)
+    return np.vstack(out) if out else np.zeros((0, n_features), dtype=dtype)
+
+
+def rows_to_csr(
+    rows: Iterable[SparseRow], n_features: int, dtype: Any = np.float64
+) -> csr_matrix:
+    """
+    Collects sparse rows into a CSR matrix. The memory used is proportional
+    to the number of non-zero values, not to ``n_rows * n_features``, which
+    is what makes large fragment or fingerprint tables manageable.
+    """
+    data: List[Any] = []
+    indices: List[int] = []
+    indptr: List[int] = [0]
+    for row in rows:
+        for j in sorted(row):
+            value = row[j]
+            if value:
+                indices.append(j)
+                data.append(value)
+        indptr.append(len(indices))
+    return csr_matrix(
+        (
+            np.array(data, dtype=dtype),
+            np.array(indices, dtype=np.int32),
+            np.array(indptr, dtype=np.int64),
+        ),
+        shape=(len(indptr) - 1, n_features),
+    )
+
+
+def to_csr(calculator: Any, x: Any) -> csr_matrix:
+    """
+    Sparse feature table of a fitted ``calculator``. Calculators that build
+    their table row by row (all of the ones in this module) never materialize
+    the dense table; for any other transformer the dense table is converted.
+    """
+    if hasattr(calculator, "transform_csr"):
+        return calculator.transform_csr(x)
+    return csr_matrix(np.asarray(calculator.transform(x), dtype=np.float64))
+
+
+def fit_to_csr(calculator: Any, x: Any) -> csr_matrix:
+    """
+    Fits ``calculator`` on ``x`` and returns its sparse feature table, in a
+    single pass where the calculator supports one. Fitting and transforming
+    separately makes the fragment calculators enumerate and canonicalize
+    every fragment twice, which is the bulk of their run time.
+    """
+    if hasattr(calculator, "fit_transform_csr"):
+        return calculator.fit_transform_csr(x)
+    calculator.fit(x)
+    return to_csr(calculator, x)
 
 
 class DescriptorCalculator:
@@ -89,6 +164,28 @@ class DescriptorCalculator:
         """
         return self.feature_names
 
+    def transform_csr(self, x: Any, y: Optional[List[Any]] = None) -> csr_matrix:
+        """
+        Sparse (CSR) version of :meth:`transform`, with the same rows and
+        columns. The base implementation converts the dense table;
+        calculators that can build the rows sparsely override it.
+        """
+        return csr_matrix(np.asarray(self.transform(x), dtype=np.float64))
+
+    def fit_transform_csr(self, x: Any, y: Optional[List[Any]] = None) -> csr_matrix:
+        """
+        Sparse (CSR) counterpart of ``fit_transform``. The base implementation
+        fits and transforms separately; calculators that can do both in one
+        pass over the molecules override it.
+        """
+        self.fit(x)  # type: ignore[attr-defined]
+        return self.transform_csr(x)
+
+
+def _as_int(value: Any) -> int:
+    """A bond or atom property as a sortable integer; absent becomes ``-1``."""
+    return -1 if value is None else int(value)
+
 
 class ChythonCircus(DescriptorCalculator, BaseEstimator, TransformerMixin):
     """
@@ -128,6 +225,7 @@ class ChythonCircus(DescriptorCalculator, BaseEstimator, TransformerMixin):
         on_bond: bool = False,
         fmt: str = "mol",
         keep_stereo: str = "no",
+        cache_names: bool = False,
     ) -> None:
         """
         Circus descriptor calculator constructor.
@@ -151,6 +249,14 @@ class ChythonCircus(DescriptorCalculator, BaseEstimator, TransformerMixin):
         param keep_stereo: ("yes", "no", or "both") applicable for reactions to
         generate stereo-keeping CGR fragments.
         :type keep_stereo: str
+
+        :param cache_names: name each distinct fragment once per pass instead
+            of once per occurrence, which is several times faster. The
+            fragments are matched by a hash of their structure rather than by
+            their canonical SMILES, so two different fragments can in
+            principle be given the same name; :func:`verify_name_cache`
+            checks a data set for that. Off by default.
+        :type cache_names: bool
         """
         self.feature_names: List[str] = []
         self.lower: int = lower
@@ -161,6 +267,7 @@ class ChythonCircus(DescriptorCalculator, BaseEstimator, TransformerMixin):
         self._name: str = "circus"
         self._size: Tuple[int, ...] = (lower, upper)
         self.keep_stereo: str = keep_stereo
+        self.cache_names: bool = cache_names
         all_params = ["C", str(lower), str(upper)]
         if on_bond:
             all_params += ["B"]
@@ -182,23 +289,215 @@ class ChythonCircus(DescriptorCalculator, BaseEstimator, TransformerMixin):
             return x.compose(), x
         return x, None
 
-    def _fragments(
+    def _adjacency(
         self, mol: Union[MoleculeContainer, CGRContainer]
-    ) -> Iterable[Tuple[frozenset, Any]]:
+    ) -> Dict[int, List[Tuple[int, Tuple[int, ...]]]]:
         """
-        Yields ``(atom numbers, substructure)`` for every center (atom, or bond
-        if ``on_bond``) and every radius from ``lower`` to ``upper``, in a fixed
-        order (radius first) that defines the feature order.
+        ``{atom: [(neighbor, bond label)]}``. The label carries everything
+        about the bond that can show up in a fragment's SMILES, as integers
+        so that it can be sorted.
         """
-        if self.on_bond:
-            centers = [(n, m) for n, m, _ in mol.bonds()]
+        adjacency: Dict[int, List[Tuple[int, Tuple[int, ...]]]] = {
+            n: [] for n, _ in mol.atoms()
+        }
+        for n, m, bond in mol.bonds():
+            # A CGR bond that exists on one side only has no order, so every
+            # part of the label is allowed to be absent.
+            label = (
+                _as_int(bond.order),
+                _as_int(getattr(bond, "stereo", None)),
+                _as_int(getattr(bond, "in_ring", None)),
+                _as_int(getattr(bond, "p_order", None)),
+            )
+            adjacency[n].append((m, label))
+            adjacency[m].append((n, label))
+        return adjacency
+
+    def _centers(
+        self,
+        mol: Union[MoleculeContainer, CGRContainer],
+        adjacency: Dict[int, List[Tuple[int, Tuple[int, ...]]]],
+    ) -> List[Tuple[int, ...]]:
+        """The atoms, or the pairs of bonded atoms if ``on_bond``."""
+        if not self.on_bond:
+            return [(n,) for n in adjacency]
+        return [(n, m) for n, m, _ in mol.bonds()]
+
+    def _spheres(
+        self,
+        mol: Union[MoleculeContainer, CGRContainer],
+        adjacency: Optional[Dict[int, List[Tuple[int, Tuple[int, ...]]]]] = None,
+    ) -> List[Tuple[Tuple[int, ...], List[frozenset]]]:
+        """
+        ``(center, spheres)`` for every center (atom, or bond if ``on_bond``),
+        from a single graph walk per center. Element ``r`` of a center's list
+        is the atoms within ``r`` bonds of it; once a sphere stops growing the
+        last one is repeated, so the list always has ``upper + 1`` elements.
+        """
+        if adjacency is None:
+            adjacency = self._adjacency(mol)
+        neighbors = {n: [m for m, _ in nb] for n, nb in adjacency.items()}
+        out: List[Tuple[Tuple[int, ...], List[frozenset]]] = []
+        for center in self._centers(mol, adjacency):
+            atoms = set(center)
+            shells = [frozenset(atoms)]
+            for _ in range(self.upper):
+                grown = atoms.union(*(neighbors[n] for n in atoms))
+                if len(grown) == len(atoms):
+                    shells.append(shells[-1])  # the sphere is saturated
+                else:
+                    atoms = grown
+                    shells.append(frozenset(atoms))
+            out.append((center, shells))
+        return out
+
+    def _identifiers(
+        self,
+        mol: Union[MoleculeContainer, CGRContainer],
+        adjacency: Dict[int, List[Tuple[int, Tuple[int, ...]]]],
+    ) -> List[Dict[int, int]]:
+        """
+        ``ids[r][n]`` identifies the sphere of radius ``r`` around atom ``n``:
+        the Morgan/ECFP recursion over the atom and bond properties, so that
+        it depends on that sphere and on nothing outside it. Computing all of
+        them costs one sweep per radius over the molecule and builds nothing.
+
+        Two different spheres can share an identifier (the Weisfeiler-Lehman
+        limitation), which is why it is only ever used together with the size
+        of the sphere, and only as a cache key - never as a feature identity.
+        """
+        labels: Dict[int, int] = {}
+        for n, atom in mol.atoms():
+            labels[n] = hash(
+                (
+                    atom.atomic_number,
+                    atom.charge,
+                    atom.isotope or 0,
+                    atom.is_radical,
+                    atom.implicit_hydrogens,
+                    atom.explicit_hydrogens,
+                    atom.stereo,
+                    atom.extended_stereo,
+                )
+            )
+        out = [labels]
+        for _ in range(self.upper):
+            previous = out[-1]
+            out.append(
+                {
+                    n: hash(
+                        (
+                            previous[n],
+                            tuple(sorted((label, previous[m]) for m, label in nb)),
+                        )
+                    )
+                    for n, nb in adjacency.items()
+                }
+            )
+        return out
+
+    def _fragment_key(
+        self,
+        adjacency: Dict[int, List[Tuple[int, Tuple[int, ...]]]],
+        invariants: Dict[int, int],
+        identifiers: Dict[int, int],
+        center: Tuple[int, ...],
+        atoms: frozenset,
+    ) -> Tuple[Any, ...]:
+        """
+        The cache key of one fragment: the identifiers of its center at this
+        radius, together with the labels of the fragment itself - how many
+        atoms and bonds it has, and what every atom looks like inside it.
+
+        The identifiers alone are not enough. They are a Weisfeiler-Lehman
+        hash, which cannot always tell two different spheres apart (a ring
+        and the chain with the same labels is the classic case), and the atom
+        labels they are built from come from the parent molecule, where
+        hydrogen counts are not filled in unless the structures were
+        standardized. The second part describes the cut subgraph itself and
+        costs one pass over its atoms.
+
+        The description of the subgraph is folded into a hash so that the key
+        stays a handful of numbers however large the fragment is; the cache
+        holds one key per distinct fragment, and the fragments of a large data
+        set are many. :func:`verify_name_cache` compares the subgraphs
+        themselves, so what the key does not separate it reports.
+        """
+        labels = []
+        bonds = 0
+        for n in atoms:
+            inside = sorted(label for m, label in adjacency[n] if m in atoms)
+            bonds += len(inside)
+            labels.append((invariants[n], tuple(inside)))
+        return (
+            tuple(sorted(identifiers[n] for n in center)),
+            len(atoms),
+            bonds // 2,
+            hash(tuple(sorted(labels))),
+        )
+
+    def _can_cache(
+        self, mol: Union[MoleculeContainer, CGRContainer], stereo: Any
+    ) -> bool:
+        """
+        Whether a fragment's name is a function of the fragment alone, so that
+        it may be memoized. It is not when the name comes from a reaction's
+        stereo annotation, and the key does not describe the dynamic state of
+        CGR atoms and bonds, so both are calculated as before.
+        """
+        return (
+            self.cache_names
+            and stereo is None
+            and not isinstance(mol, CGRContainer)
+        )
+
+    def _fragments(
+        self,
+        mol: Union[MoleculeContainer, CGRContainer],
+        stereo: Optional[ReactionStereo] = None,
+        cache: Optional[Dict[Any, List[str]]] = None,
+    ) -> Iterator[Tuple[frozenset, List[str]]]:
+        """
+        Yields ``(atom numbers, feature names)`` for every center (atom, or
+        bond if ``on_bond``) and every radius from ``lower`` to ``upper``, in
+        a fixed order (radius first) that defines the feature order.
+
+        The same set of atoms reached from another center or radius is yielded
+        once only. Cutting the substructure out and canonicalizing it is the
+        most expensive step by a wide margin, so the duplicates are dropped
+        before it rather than after.
+
+        With ``cache`` (and ``cache_names``), a fragment that another molecule
+        of the same pass already named is not cut out again. The cache is
+        keyed on the sphere's identifier and size, which is cheap but is a
+        hash: see :func:`verify_name_cache`.
+        """
+        adjacency = self._adjacency(mol)
+        spheres = self._spheres(mol, adjacency)
+        identifiers: List[Dict[int, int]] = []
+        if cache is not None and self._can_cache(mol, stereo):
+            identifiers = self._identifiers(mol, adjacency)
         else:
-            centers = [(n,) for n, _ in mol.atoms()]
+            cache = None
+        seen: set = set()
         for length in range(self.lower, self.upper + 1):
-            for center in centers:
-                # deep is the radius of the neighborhood sphere in bonds
-                sub = mol.augmented_substructure(center, deep=length)
-                yield frozenset(n for n, _ in sub.atoms()), sub
+            for center, shells in spheres:
+                atoms = shells[length]
+                if atoms in seen:
+                    continue
+                seen.add(atoms)
+                if cache is None:
+                    yield atoms, self._names(mol.substructure(atoms), stereo)
+                    continue
+                key = self._fragment_key(
+                    adjacency, identifiers[0], identifiers[length], center, atoms
+                )
+                names = cache.get(key)
+                if names is None:
+                    names = cache[key] = self._names(
+                        mol.substructure(atoms), stereo
+                    )
+                yield atoms, names
 
     def _names(self, sub: Any, stereo: Optional[ReactionStereo]) -> List[str]:
         """Feature name(s) of one substructure, depending on ``keep_stereo``."""
@@ -232,18 +531,77 @@ class ChythonCircus(DescriptorCalculator, BaseEstimator, TransformerMixin):
             doesn't change the function at all.
         :type y: None
         """
-        names: Dict[str, None] = {}  # insertion-ordered set
+        self._fit(X)
+        return self
+
+    def _fit(
+        self,
+        X: Iterable[Union[MoleculeContainer, CGRContainer, ReactionContainer, str]],
+        collect: bool = False,
+        dtype: Any = np.int64,
+    ) -> Optional[csr_matrix]:
+        """
+        Collects the feature names from ``X``, and with ``collect`` the feature
+        values as well, as a CSR matrix. Fitting and transforming the same
+        molecules separately means enumerating and canonicalizing every
+        fragment twice, so ``fit_transform`` keeps what this pass already found.
+        """
+        index: Dict[str, int] = {}  # name -> column, in insertion order
+        data: List[int] = []
+        indices: List[int] = []
+        indptr: List[int] = [0]
+        cache: Optional[Dict[Any, List[str]]] = {} if self.cache_names else None
         for x in X:
             mol, reaction = self._prepare(x)
             stereo = self._stereo(reaction)
-            for _, sub in self._fragments(mol):
-                for name in self._names(sub, stereo):
+            row: Dict[int, int] = {}
+            for _, names in self._fragments(mol, stereo, cache):
+                for name in names:
                     # if only_dynamic is on, skip all non-dynamic fragments
                     if self.only_dynamic and ">" not in name:
                         continue
-                    names.setdefault(name)
-        self.feature_names = list(names)
-        return self
+                    j = index.get(name)
+                    if j is None:
+                        j = index[name] = len(index)
+                    if collect:
+                        row[j] = row.get(j, 0) + 1
+            if collect:
+                for j in sorted(row):
+                    indices.append(j)
+                    data.append(row[j])
+                indptr.append(len(indices))
+        self.feature_names = list(index)
+        if not collect:
+            return None
+        return csr_matrix(
+            (
+                np.array(data, dtype=dtype),
+                np.array(indices, dtype=np.int32),
+                np.array(indptr, dtype=np.int64),
+            ),
+            shape=(len(indptr) - 1, len(index)),
+        )
+
+    def fit_transform(
+        self,
+        X: Iterable[Union[MoleculeContainer, CGRContainer, ReactionContainer, str]],
+        y: Optional[List[Any]] = None,
+        **fit_params: Any,
+    ) -> DataFrame:
+        """
+        Fits the calculator and returns its feature table, in one pass over
+        the molecules instead of the two that ``fit`` then ``transform`` need.
+        """
+        table = cast(csr_matrix, self._fit(X, collect=True))
+        return pd.DataFrame(table.toarray(), columns=self.feature_names)
+
+    def fit_transform_csr(
+        self,
+        X: Iterable[Union[MoleculeContainer, CGRContainer, ReactionContainer, str]],
+        y: Optional[List[Any]] = None,
+    ) -> csr_matrix:
+        """Sparse (CSR) version of :meth:`fit_transform`."""
+        return cast(csr_matrix, self._fit(X, collect=True, dtype=np.float64))
 
     def transform(
         self,
@@ -267,24 +625,154 @@ class ChythonCircus(DescriptorCalculator, BaseEstimator, TransformerMixin):
             doesn't change the function at all.
         :type y: None
         """
+        table = rows_to_array(self._rows(X), len(self.feature_names))
+        return pd.DataFrame(table, columns=self.feature_names)
+
+    def transform_csr(
+        self,
+        X: Iterable[Union[MoleculeContainer, CGRContainer, ReactionContainer, str]],
+        y: Optional[List[Any]] = None,
+    ) -> csr_matrix:
+        """Sparse (CSR) version of :meth:`transform`."""
+        return rows_to_csr(self._rows(X), len(self.feature_names))
+
+    def _rows(
+        self,
+        X: Iterable[Union[MoleculeContainer, CGRContainer, ReactionContainer, str]],
+    ) -> Iterator[SparseRow]:
+        """Yields the fragment counts of every molecule as a sparse row."""
         index = {name: j for j, name in enumerate(self.feature_names)}
-        rows: List[np.ndarray] = []
+        cache: Optional[Dict[Any, List[str]]] = {} if self.cache_names else None
         for x in X:
             mol, reaction = self._prepare(x)
             stereo = self._stereo(reaction)
-            counts = np.zeros(len(index), dtype=np.int64)
-            visited: set = set()
-            for atoms, sub in self._fragments(mol):
-                if atoms in visited:
-                    continue
-                visited.add(atoms)
-                for name in self._names(sub, stereo):
+            counts: SparseRow = {}
+            for _, names in self._fragments(mol, stereo, cache):
+                for name in names:
                     j = index.get(name)
                     if j is not None:
-                        counts[j] += 1
-            rows.append(counts)
-        table = np.vstack(rows) if rows else np.zeros((0, len(index)), np.int64)
-        return pd.DataFrame(table, columns=self.feature_names)
+                        counts[j] = counts.get(j, 0) + 1
+            yield counts
+
+
+class NameClash(NamedTuple):
+    """
+    One fragment that the name cache and a plain calculation disagree about,
+    as reported by :func:`verify_name_cache`.
+
+    ``same_structure`` tells the two kinds of disagreement apart, by
+    comparing the two fragments as labelled graphs rather than as strings.
+
+    ``False`` is the one to worry about: two genuinely different fragments
+    share a cache key, so the cache merges them into one feature and the
+    table it produces is wrong.
+
+    ``True`` means the two fragments are the same labelled subgraph that
+    chython wrote as two different SMILES. This happens when the molecules
+    were not standardized, because the canonical SMILES of a cut fragment is
+    then not independent of how the atoms happen to be numbered. A plain
+    calculation gives that one structure two feature names and two columns,
+    while the cache gives it one; the cache is the consistent one here.
+    Standardizing the input (``canonicalize()``, or the preparer's
+    ``--standardize``) removes these.
+    """
+
+    molecule: str
+    first_molecule: str
+    cached: str
+    plain: str
+    same_structure: bool
+
+
+def _subgraph_signature(
+    mol: Union[MoleculeContainer, CGRContainer], atoms: frozenset
+) -> Tuple[Any, ...]:
+    """
+    The subgraph induced by ``atoms``, as a label multiset: enough to say
+    whether two fragments are the same structure, independently of atom
+    numbering and of how chython chose to write them.
+    """
+    labels = sorted(
+        (
+            a.atomic_number,
+            a.charge,
+            a.isotope or 0,
+            a.is_radical,
+            a.implicit_hydrogens,
+            a.explicit_hydrogens,
+            sorted(
+                int(b.order) for m, b in mol._bonds[n].items() if m in atoms
+            ),
+        )
+        for n, a in mol.atoms()
+        if n in atoms
+    )
+    return (tuple(map(str, labels)),)
+
+
+def verify_name_cache(
+    calculator: "ChythonCircus",
+    X: Iterable[Any],
+) -> List[NameClash]:
+    """
+    Checks the fragment name cache of ``ChythonCircus(cache_names=True)``
+    against the canonical name of every fragment of ``X``.
+
+    The cache matches fragments by a hash of their structure, which is cheap
+    but, like any hash, can in principle give two different fragments the
+    same key and so merge them into one feature. This names every fragment
+    both ways and returns one :class:`NameClash` per disagreement. An empty
+    list means the key told every fragment of this data set apart, and a
+    memoized run produces exactly the table a plain run does.
+
+    Read the ``same_structure`` field of anything it returns before
+    concluding that the cache is at fault; see :class:`NameClash`.
+
+    It is roughly twice the work of a plain calculation, so it belongs in a
+    one-off check of a data set, not in a run.
+    """
+    if not calculator.cache_names:
+        raise ValueError(
+            "The calculator does not cache the fragment names; there is "
+            "nothing to verify. Build it with cache_names=True."
+        )
+    first: Dict[Any, Tuple[Any, frozenset, List[str]]] = {}
+    clashes: List[NameClash] = []
+    for x in X:
+        mol, reaction = calculator._prepare(x)
+        stereo = calculator._stereo(reaction)
+        if not calculator._can_cache(mol, stereo):
+            continue  # these fragments are named as they always were
+        adjacency = calculator._adjacency(mol)
+        identifiers = calculator._identifiers(mol, adjacency)
+        seen: set = set()
+        for radius in range(calculator.lower, calculator.upper + 1):
+            for center, shells in calculator._spheres(mol, adjacency):
+                atoms = shells[radius]
+                if atoms in seen:
+                    continue
+                seen.add(atoms)
+                key = calculator._fragment_key(
+                    adjacency, identifiers[0], identifiers[radius], center, atoms
+                )
+                names = calculator._names(mol.substructure(atoms), stereo)
+                if key not in first:
+                    first[key] = (mol, atoms, names)
+                    continue
+                first_mol, first_atoms, first_names = first[key]
+                if first_names == names:
+                    continue
+                clashes.append(
+                    NameClash(
+                        str(mol),
+                        str(first_mol),
+                        ",".join(first_names),
+                        ",".join(names),
+                        _subgraph_signature(first_mol, first_atoms)
+                        == _subgraph_signature(mol, atoms),
+                    )
+                )
+    return clashes
 
 
 class ChythonLinear(DescriptorCalculator, BaseEstimator, TransformerMixin):
@@ -377,9 +865,27 @@ class ChythonLinear(DescriptorCalculator, BaseEstimator, TransformerMixin):
             doesn't change the function at all.
         :type y: None
         """
-        df = pd.DataFrame(columns=self.feature_names, dtype=int)
+        table = rows_to_array(self._rows(X), len(self.feature_names))
+        return pd.DataFrame(table, columns=self.feature_names)
 
-        output: List[Dict[int, Any]] = []
+    def transform_csr(
+        self,
+        X: Iterable[Union[MoleculeContainer, CGRContainer, ReactionContainer, str]],
+        y: Optional[List[Any]] = None,
+    ) -> csr_matrix:
+        """Sparse (CSR) version of :meth:`transform`."""
+        return rows_to_csr(self._rows(X), len(self.feature_names))
+
+    def _rows(
+        self,
+        X: Iterable[Union[MoleculeContainer, CGRContainer, ReactionContainer, str]],
+    ) -> Iterator[SparseRow]:
+        """
+        Yields the occurrence counts of the fitted fragment hashes of every
+        molecule as a sparse row. Hashes that are not in the feature list are
+        dropped, as no new features are added in transform.
+        """
+        index = {name: j for j, name in enumerate(self.feature_names)}
         for m in X:
             if self.fmt == "smiles":
                 m = smiles(m)
@@ -387,16 +893,14 @@ class ChythonLinear(DescriptorCalculator, BaseEstimator, TransformerMixin):
             if isinstance(m, ReactionContainer):
                 reac = m
                 m = reac.compose()
-            output.append(
-                m.linear_smiles_hash(self.lower, self.upper, number_bit_pairs=0)
-            )
-        output_df = pd.DataFrame(output)
-        output_df = output_df.map(lambda x: len(x) if isinstance(x, list) else 0)
-
-        output2 = output_df[output_df.columns.intersection(df.columns)]
-        df = pd.concat([df, output2])
-        df = df.fillna(0)
-        return df
+            row: SparseRow = {}
+            for name, found in m.linear_smiles_hash(
+                self.lower, self.upper, number_bit_pairs=0
+            ).items():
+                j = index.get(name)
+                if j is not None and isinstance(found, list):
+                    row[j] = len(found)
+            yield row
 
 
 class Fingerprinter(DescriptorCalculator, BaseEstimator, TransformerMixin):
@@ -620,58 +1124,75 @@ class Fingerprinter(DescriptorCalculator, BaseEstimator, TransformerMixin):
             doesn't change the function at all.
         :type y: None
         """
-        res = []
-        for x in X:
-            m = Chem.MolFromSmiles(str(x))
-            if self.fp_type == "avalon":
-                res.append(pyAvalonTools.GetAvalonFP(m, nBits=self.nBits))
-            elif self.fp_type == "layered":
-                res.append(
-                    Chem.LayeredFingerprint(
-                        m, fpSize=self.nBits, maxPath=self.size[0], **self.params
-                    )
-                )
+        # These are bit fingerprints, so a byte per value is enough
+        table = rows_to_array(self._rows(X), self.nBits, dtype=np.uint8)
+        return pd.DataFrame(table, columns=self.get_feature_names())
+
+    def transform_csr(
+        self,
+        X: Iterable[Union[MoleculeContainer, CGRContainer, ReactionContainer, str]],
+        y: Optional[List[Any]] = None,
+    ) -> csr_matrix:
+        """Sparse (CSR) version of :meth:`transform`."""
+        return rows_to_csr(self._rows(X), self.nBits)
+
+    def _fingerprint(self) -> Any:
+        """
+        Returns a function that calculates the fingerprint of one RDKit
+        molecule as a bit array. The RDKit generator is built once here
+        instead of once per molecule.
+        """
+        if self.fp_type == "avalon":
+            return lambda m: pyAvalonTools.GetAvalonFP(m, nBits=self.nBits)
+        if self.fp_type == "layered":
+            return lambda m: Chem.LayeredFingerprint(
+                m, fpSize=self.nBits, maxPath=self.size[0], **self.params
+            )
+
+        if not hasattr(self, "chirality"):  # Back compatibility
+            self.chirality = False
+            warn(
+                "Compatibility mode: The pipeline was created with an older "
+                "version of DOPTools. Consider recreating it"
+            )
+
+        if self.fp_type == "atompairs":
+            frg = Chem.rdFingerprintGenerator.GetAtomPairGenerator(
+                includeChirality=self.chirality, fpSize=self.nBits
+            )
+        elif self.fp_type == "morgan":
+            if "useFeatures" in self.params and self.params["useFeatures"]:
+                feat_gen = Chem.rdFingerprintGenerator.GetMorganFeatureAtomInvGen()
             else:
-                if not hasattr(self, "chirality"):  # Back compatibility
-                    self.chirality = False
-                    warn(
-                        "Compatibility mode: The pipeline was created with an older "
-                        "version of DOPTools. Consider recreating it"
-                    )
+                feat_gen = None
 
-                if self.fp_type == "atompairs":
-                    frg = Chem.rdFingerprintGenerator.GetAtomPairGenerator(
-                        includeChirality=self.chirality, fpSize=self.nBits
-                    )
-                elif self.fp_type == "morgan":
-                    if "useFeatures" in self.params and self.params["useFeatures"]:
-                        feat_gen = (
-                            Chem.rdFingerprintGenerator.GetMorganFeatureAtomInvGen()
-                        )
-                    else:
-                        feat_gen = None
+            frg = Chem.rdFingerprintGenerator.GetMorganGenerator(
+                radius=self.radius,
+                includeChirality=self.chirality,
+                fpSize=self.nBits,
+                atomInvariantsGenerator=feat_gen,
+            )
+        elif self.fp_type == "torsion":
+            frg = Chem.rdFingerprintGenerator.GetTopologicalTorsionGenerator(
+                includeChirality=self.chirality, fpSize=self.nBits
+            )
+        elif self.fp_type == "rdkfp":
+            frg = Chem.rdFingerprintGenerator.GetRDKitFPGenerator(
+                maxPath=self.radius, useHs=False, fpSize=self.nBits, **self.params
+            )
+        else:
+            raise ValueError("Unknown fingerprint type")
+        return frg.GetFingerprintAsNumPy
 
-                    frg = Chem.rdFingerprintGenerator.GetMorganGenerator(
-                        radius=self.radius,
-                        includeChirality=self.chirality,
-                        fpSize=self.nBits,
-                        atomInvariantsGenerator=feat_gen,
-                    )
-                elif self.fp_type == "torsion":
-                    frg = Chem.rdFingerprintGenerator.GetTopologicalTorsionGenerator(
-                        includeChirality=self.chirality, fpSize=self.nBits
-                    )
-                elif self.fp_type == "rdkfp":
-                    frg = Chem.rdFingerprintGenerator.GetRDKitFPGenerator(
-                        maxPath=self.radius,
-                        useHs=False,
-                        fpSize=self.nBits,
-                        **self.params
-                    )
-                else:
-                    raise ValueError("Unknown fingerprint type")
-                res.append(frg.GetFingerprintAsNumPy(m))
-        return pd.DataFrame(np.array(res), columns=[str(i) for i in range(self.nBits)])
+    def _rows(
+        self,
+        X: Iterable[Union[MoleculeContainer, CGRContainer, ReactionContainer, str]],
+    ) -> Iterator[SparseRow]:
+        """Yields the set bits of the fingerprint of every molecule."""
+        fingerprint = self._fingerprint()
+        for x in X:
+            bits = np.asarray(fingerprint(Chem.MolFromSmiles(str(x))))
+            yield {int(j): int(bits[j]) for j in np.flatnonzero(bits)}
 
 
 class DescriptorLike(Protocol):
@@ -764,25 +1285,98 @@ class ComplexFragmentor(DescriptorCalculator, BaseEstimator, TransformerMixin):
         :param y: required by default by scikit-learn standards, but
             doesn't change the function at all.
         :type y: None
-        """
-        concat: List[DataFrame] = []
-        if not isinstance(x, DataFrame) and isinstance(x, (dict, list, pd.Series)):
-            x = pd.DataFrame(x if isinstance(x, list) else [x])
-        for k, v in self.associator:
-            if len(x.shape) == 1:
-                if k == "numerical":
-                    concat.append(v.transform(x.iloc[:1]))
-                else:
-                    concat.append(v.transform([x.iloc[:1][k]]))
 
-            else:
-                if k == "numerical":
-                    concat.append(v.transform(x))
-                else:
-                    concat.append(v.transform(x[k]))
+        The result has one row per row of ``x``, in the same order, and a fresh
+        0-based index like the other calculators. ``x`` may therefore be any
+        slice of a larger data frame.
+        """
+        x = self._as_frame(x)
+        concat: List[DataFrame] = []
+        for k, v in self.associator:
+            block = v.transform(x) if k == "numerical" else v.transform(x[k])
+            # Each calculator indexes its block differently (structural ones
+            # restart from 0, PassThrough keeps the index of x). concat(axis=1)
+            # would align on those labels and invent rows, so make every block
+            # positional first.
+            concat.append(block.reset_index(drop=True))
         res = pd.concat(concat, axis=1, sort=False)
+        self._check_width(res.shape[1])
         res.columns = self.feature_names
         return res
+
+    def transform_csr(
+        self,
+        x: Union[DataFrame, Dict[str, Any], List[Any], pd.Series],
+        y: Optional[List[Any]] = None,
+    ) -> csr_matrix:
+        """
+        Sparse (CSR) version of :meth:`transform`: every calculator produces
+        its block sparsely (where it can) and the blocks are stacked
+        horizontally, in the order of the feature names.
+        """
+        x = self._as_frame(x)
+        blocks = [
+            to_csr(v, x if k == "numerical" else x[k]) for k, v in self.associator
+        ]
+        res = sparse_hstack(blocks, format="csr")
+        self._check_width(res.shape[1])
+        return res
+
+    def fit_transform(
+        self,
+        x: Union[DataFrame, Dict[str, Any], List[Any], pd.Series],
+        y: Optional[List[Any]] = None,
+        **fit_params: Any,
+    ) -> DataFrame:
+        """
+        Fits every calculator and builds its block in the same pass, which
+        for the fragment calculators halves the work of ``fit`` followed by
+        ``transform``. The result is the same as that of ``transform``.
+        """
+        x = self._as_frame(x)
+        self.feature_names = []
+        concat: List[DataFrame] = []
+        for k, v in self.associator:
+            block = v.fit_transform(x if k == "numerical" else x[k])
+            self.feature_names += [k + "::" + f for f in v.get_feature_names()]
+            # Blocks are stacked by position, never by index label; see
+            # :meth:`transform`.
+            concat.append(block.reset_index(drop=True))
+        res = pd.concat(concat, axis=1, sort=False)
+        self._check_width(res.shape[1])
+        res.columns = self.feature_names
+        return res
+
+    def fit_transform_csr(
+        self,
+        x: Union[DataFrame, Dict[str, Any], List[Any], pd.Series],
+        y: Optional[List[Any]] = None,
+    ) -> csr_matrix:
+        """Sparse (CSR) version of :meth:`fit_transform`."""
+        x = self._as_frame(x)
+        self.feature_names = []
+        blocks: List[csr_matrix] = []
+        for k, v in self.associator:
+            blocks.append(fit_to_csr(v, x if k == "numerical" else x[k]))
+            self.feature_names += [k + "::" + f for f in v.get_feature_names()]
+        res = sparse_hstack(blocks, format="csr")
+        self._check_width(res.shape[1])
+        return res
+
+    @staticmethod
+    def _as_frame(x: Any) -> DataFrame:
+        """A single row given as a dict/list/Series becomes a one-row frame."""
+        if not isinstance(x, DataFrame) and isinstance(x, (dict, list, pd.Series)):
+            return pd.DataFrame(x if isinstance(x, list) else [x])
+        return x
+
+    def _check_width(self, columns: int) -> None:
+        if columns != len(self.feature_names):
+            raise ValueError(
+                "The calculators produced {} columns, but the fitted "
+                "ComplexFragmentor has {} features; was it fitted on data with "
+                "the same columns?".format(columns, len(self.feature_names))
+            )
 
 
 # class Mordred2DCalculator(DescriptorCalculator, BaseEstimator, TransformerMixin):
@@ -1025,4 +1619,10 @@ __all__ = [
     "DescriptorCalculator",
     "Fingerprinter",
     "PassThrough",
+    "rows_to_array",
+    "rows_to_csr",
+    "to_csr",
+    "fit_to_csr",
+    "verify_name_cache",
+    "NameClash",
 ]

@@ -30,16 +30,26 @@ from typing import Any, Dict, Iterable, List, Tuple
 import numpy as np
 import pandas as pd
 from chython import smiles
+from scipy.sparse import save_npz
 from sklearn.datasets import dump_svmlight_file
 
-from doptools.chem.chem_features import ComplexFragmentor, PassThrough
+from doptools.chem.chem_features import (
+    ComplexFragmentor,
+    PassThrough,
+    fit_to_csr,
+)
 from doptools.chem.solvents import SolventVectorizer
 from doptools.optimizer.config import get_raw_calculator
 from doptools.optimizer.preparer import (
+    DESCRIPTOR_FORMATS,
+    FORMATS_WITHOUT_NAMES,
     calculate_and_output,
     check_parameters,
     create_input,
     create_output_dir,
+    output_structures,
+    write_feature_names,
+    write_structures,
 )
 
 logging.basicConfig(
@@ -82,11 +92,36 @@ basic_params: Dict[str, Any] = {
 }
 
 
+def _warn_about_the_name_cache(cache: Any, standardize: Any) -> None:
+    """
+    The fragment name cache matches fragments by structure. Without
+    standardized structures the canonical SMILES of a fragment also depends
+    on how its atoms happen to be numbered, so a cached run and a plain run
+    can name the same fragment differently - the cached one being the
+    consistent of the two. Worth saying out loud rather than leaving to the
+    verifier.
+    """
+    if cache and not standardize:
+        message = (
+            "--cache_fragment_names without --standardize: the fragment "
+            "names of unstandardized structures are not unique, so the "
+            "feature list may differ from a run without the cache. Check the "
+            "data set with chem_features.verify_name_cache."
+        )
+        logging.warning(message)
+        print("Warning: " + message)
+
+
 def _calculate_and_output(
     input_params: Tuple[Any, pd.DataFrame, np.ndarray, str, str, bool, str]
 ) -> None:
     calculator, data, prop, prop_name, output_folder, pickles, fmt = input_params
-    desc = calculator.fit_transform(data)
+    # npz keeps the table sparse from the start: the dense table of a large
+    # set of molecules is what runs out of memory. Fitting and transforming
+    # happen in one pass; see preparer.calculate_descriptor_table.
+    desc = (
+        fit_to_csr(calculator, data) if fmt == "npz" else calculator.fit_transform(data)
+    )
 
     if not os.path.exists(output_folder):
         os.makedirs(
@@ -111,8 +146,25 @@ def _calculate_and_output(
     output_name = os.path.join(
         output_folder, ".".join([prop_name, calculator.short_name, fmt])
     )
-    if fmt == "csv":
-        desc = pd.concat([pd.Series(prop, name=prop_name), desc], axis=1, sort=False)
+    if fmt in FORMATS_WITHOUT_NAMES:
+        # The file itself has no header; the names go next to it.
+        write_feature_names(
+            output_folder,
+            prop_name,
+            calculator.short_name,
+            calculator.get_feature_names(),
+            first_column=1 if fmt == "svm" else 0,
+        )
+    if fmt == "npz":
+        # Features only; the property and the structures are in the
+        # companion <property>.structures.csv file.
+        save_npz(output_name, desc)
+    elif fmt == "csv":
+        desc = pd.concat(
+            [pd.Series(prop, name=prop_name), desc.reset_index(drop=True)],
+            axis=1,
+            sort=False,
+        )
         desc.to_csv(output_name, index=False)
     else:
         dump_svmlight_file(
@@ -143,14 +195,24 @@ def _perform_fullconfig(fullconfig: Dict[str, Any]) -> None:
 
     property_col = fullconfig["property"]
     y = data[property_col]
-    indices = y[pd.notnull(y)].index
+    # positions, so that .iloc below is correct whatever the index of the table
+    indices = np.flatnonzero(pd.notnull(y).to_numpy())
     if len(indices) < len(data):
         print(
             f"'{property_col}' column warning: only {len(indices)} out of {len(data)} instances have the property."
         )
         print("Molecules that don't have the property will be discarded from the set.")
-    y = y.iloc[indices]
-    data = data.iloc[indices]
+    # the property is passed on as a plain array: the descriptor tables are
+    # indexed by position, and a leftover index would misalign the two
+    y = y.iloc[indices].to_numpy()
+    data = data.iloc[indices].reset_index(drop=True)
+
+    write_structures(
+        fullconfig["output_folder"],
+        fullconfig["property_name"],
+        y,
+        data[list(fullconfig["structures"].keys())],
+    )
 
     if (
         "numerical" in fullconfig.keys()
@@ -169,6 +231,8 @@ def _perform_fullconfig(fullconfig: Dict[str, Any]) -> None:
                     if t in ["morgan", "torsion", "atompairs"]:
                         d["chirality"] = [True]
                 d["fmt"] = ["smiles"]
+                if t == "circus" and fullconfig.get("cache_names"):
+                    d["cache_names"] = [True]
                 param_values = list(d.values())
                 for p in [dict(zip(list(d.keys()), i)) for i in product(*param_values)]:
                     associators[-1].append((s, get_raw_calculator(t, p)))
@@ -190,6 +254,8 @@ def _perform_fullconfig(fullconfig: Dict[str, Any]) -> None:
         for s in fullconfig["structures"].keys():
             for t, d in fullconfig["structures"][s].items():
                 d["fmt"] = ["smiles"]
+                if t == "circus" and fullconfig.get("cache_names"):
+                    d["cache_names"] = [True]
                 param_values = list(d.values())
                 for p in [dict(zip(list(d.keys()), i)) for i in product(*param_values)]:
                     calc = get_raw_calculator(t, p)
@@ -271,6 +337,12 @@ def _enumerate_parameters(args: Any) -> Dict[str, Dict[str, Any]]:
         for nb in _set_default(args.atompairs_nBits, [1024]):
             param_dict[_make_name(("atompairs", nb))] = {"nBits": nb}
     if args.circus:
+        # --cache_fragment_names is opt-in; see ChythonCircus.cache_names
+        extra: Dict[str, Any] = (
+            {"cache_names": True}
+            if getattr(args, "cache_fragment_names", False)
+            else {}
+        )
         for lower in _set_default(args.circus_min, [1]):
             for upper in _set_default(args.circus_max, [2]):
                 if int(lower) <= int(upper):
@@ -279,11 +351,13 @@ def _enumerate_parameters(args: Any) -> Dict[str, Dict[str, Any]]:
                             "lower": lower,
                             "upper": upper,
                             "on_bond": True,
+                            **extra,
                         }
                     else:
                         param_dict[_make_name(("circus", lower, upper))] = {
                             "lower": lower,
                             "upper": upper,
+                            **extra,
                         }
     if args.linear:
         for lower in _set_default(args.linear_min, [2]):
@@ -362,8 +436,10 @@ def launch_preparer() -> None:
         action="store",
         type=str,
         default="svm",
-        choices=["svm", "csv"],
-        help="Descriptor files format. Default = svm.",
+        choices=list(DESCRIPTOR_FORMATS),
+        help="Descriptor files format: svm (SVMlight, property included), "
+        "csv (dense table, property in the first column) or npz (sparse SciPy "
+        "matrix of the features alone). Default = svm.",
     )
     parser.add_argument(
         "-p",
@@ -595,6 +671,15 @@ def launch_preparer() -> None:
         help="Maximum radius of CircuS fragments. Allows several numbers, which will be stored separately. Default = 2.",
     )
     parser.add_argument(
+        "--cache_fragment_names",
+        action="store_true",
+        help="Name each distinct CircuS fragment once per data set instead of "
+        "once per occurrence, which is several times faster. The fragments are "
+        "matched by a hash of their structure rather than by their canonical "
+        "SMILES, so this is off by default; use it with --standardize, and "
+        "check a data set once with chem_features.verify_name_cache.",
+    )
+    parser.add_argument(
         "--onbond",
         action="store_true",
         help="Toggle the calculation of CircuS fragments on bonds. With this option the fragments will be bond-cetered, making a bond the minimal element.",
@@ -620,6 +705,10 @@ def launch_preparer() -> None:
     if args.full_config:
         with open(args.full_config) as f:
             fconfig = json.load(f)
+        if args.cache_fragment_names:
+            fconfig["cache_names"] = True
+        _warn_about_the_name_cache(fconfig.get("cache_names"),
+                                   fconfig.get("standardize"))
         _perform_fullconfig(fconfig)
     else:
         if args.load_config == "basic":
@@ -630,6 +719,7 @@ def launch_preparer() -> None:
             vars(args).update(p)
 
         check_parameters(args)
+        _warn_about_the_name_cache(args.cache_fragment_names, args.standardize)
 
         input_params = {
             "input_file": args.input,
@@ -652,6 +742,11 @@ def launch_preparer() -> None:
         create_output_dir(output_params["output"])
 
         inpt = create_input(input_params)
+        # One file per property with the structures and the property, next to
+        # the descriptor folders: the only source of the property for npz, and
+        # what lets the optimizer report the structures with the predictions.
+        for path in output_structures(inpt, output_params):
+            print("The structures and the property are saved to", path)
 
         descriptor_dictionary = _enumerate_parameters(args)
         # Create a multiprocessing pool (excluding mordred) with the specified number of processes

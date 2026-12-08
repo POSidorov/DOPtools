@@ -52,6 +52,7 @@ import traceback
 import warnings
 from dataclasses import dataclass
 from multiprocessing.connection import wait
+from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -60,7 +61,7 @@ import pandas as pd
 from optuna.study import StudyDirection
 from optuna.trial import TrialState
 from pandas import DataFrame
-from scipy.sparse import issparse
+from scipy.sparse import issparse, load_npz
 from scipy.stats import mode
 from sklearn.datasets import load_svmlight_file
 from sklearn.feature_selection import VarianceThreshold
@@ -72,13 +73,14 @@ from sklearn.metrics import (
 )
 from sklearn.metrics import mean_absolute_error as mae
 from sklearn.metrics import roc_auc_score
-from sklearn.model_selection import KFold, cross_val_predict
+from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelBinarizer, LabelEncoder, MinMaxScaler
-from sklearn.utils import shuffle
 from threadpoolctl import threadpool_limits
 
 from doptools.optimizer.config import get_raw_model, suggest_params
+from doptools.optimizer.preparer import FEATURES_SUFFIX, STRUCTURES_SUFFIX
 from doptools.optimizer.utils import r2, rmse
+from doptools.optimizer.validation import KFoldValidation, Splits, split_table
 
 warnings.simplefilter(action="ignore", category=FutureWarning)
 warnings.simplefilter(action="ignore", category=DeprecationWarning)
@@ -86,6 +88,7 @@ warnings.simplefilter(action="ignore", category=DeprecationWarning)
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 TRIALS_LOG = "trials.jsonl"
+SPLITS_FILE = "validation_splits.csv"
 
 
 class TopNPatienceCallback:
@@ -131,14 +134,56 @@ class TopNPatienceCallback:
                 pass
 
 
+def structures_file(datadir: str, propname: str) -> Optional[str]:
+    """
+    Path of the preparer's ``<propname>.structures.csv``, looked up in
+    ``datadir`` and in its parent folder (where it is written when the
+    descriptors go into one subfolder per type). None if there is none.
+    """
+    name = ".".join([propname, STRUCTURES_SUFFIX])
+    folder = os.path.abspath(datadir)
+    for candidate in (os.path.join(folder, name),
+                      os.path.join(os.path.dirname(folder), name)):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def collect_structures(datadir: str, propname: str) -> Optional[DataFrame]:
+    """
+    The structure column(s) of the property's structures file (everything
+    but the property itself), or None if the preparer wrote no such file.
+    Passed to :func:`launch_study` to report the structures next to the
+    predictions.
+    """
+    path = structures_file(datadir, propname)
+    if path is None:
+        return None
+    table = pd.read_csv(path)
+    return table.drop(columns=[propname], errors="ignore")
+
+
 def collect_data(
     datadir: str, task: str, fmt: str = "svm"
 ) -> Tuple[Dict[str, Any], DataFrame]:
+    """
+    Reads the descriptor files of ``datadir`` written by the preparer, as
+    ``({descriptor name: feature table}, properties)``.
+
+    ``svm`` and ``csv`` files contain the property; ``npz`` files are sparse
+    matrices of the features alone and the property is read from the
+    companion ``<property>.structures.csv`` (see :func:`structures_file`).
+    """
     desc_dict: Dict[str, Any] = {}
     y: Dict[str, Any] = {}
-    for f in glob.glob(os.path.join(datadir, "*." + fmt)):
-        propname = f.split(os.sep)[-1].split(".")[0]
-        name = f.split(os.sep)[-1][len(propname) + 1 : -4]
+    for f in sorted(glob.glob(os.path.join(datadir, "*." + fmt))):
+        filename = f.split(os.sep)[-1]
+        if filename.endswith("." + STRUCTURES_SUFFIX) or filename.endswith(
+            "." + FEATURES_SUFFIX
+        ):
+            continue  # neither companion file is a descriptor table
+        propname = filename.split(".")[0]
+        name = filename[len(propname) + 1 : -4]
         if fmt == "svm":
             desc_dict[name], y[propname] = load_svmlight_file(f)
         elif fmt == "csv":
@@ -146,6 +191,28 @@ def collect_data(
             y[propname] = data[propname]
             col_idx = list(data.columns).index(propname)
             desc_dict[name] = data.iloc[:, col_idx + 1 :]
+        elif fmt == "npz":
+            desc_dict[name] = load_npz(f)
+            path = structures_file(datadir, propname)
+            if path is None:
+                raise FileNotFoundError(
+                    "{} holds the features alone; the property is expected in "
+                    "{}, which was not found in {} or its parent folder. It is "
+                    "written by the preparer next to the descriptor "
+                    "folders.".format(
+                        f, ".".join([propname, STRUCTURES_SUFFIX]), datadir
+                    )
+                )
+            values = pd.read_csv(path)[propname]
+            if len(values) != desc_dict[name].shape[0]:
+                raise ValueError(
+                    "{} has {} rows but {} has {} property values".format(
+                        f, desc_dict[name].shape[0], path, len(values)
+                    )
+                )
+            y[propname] = values
+        else:
+            raise ValueError("Unknown descriptor file format: " + fmt)
     if task.endswith("C"):
         return desc_dict, pd.DataFrame(y, dtype=int)
     else:
@@ -172,9 +239,13 @@ def _class_probabilities(
             by_class.setdefault(int(cls), []).append(pred[col])
     if not by_class:
         return None
-    proba = np.column_stack(
-        [np.mean(np.array(by_class[k], dtype=float), axis=0) for k in sorted(by_class)]
-    )
+    with warnings.catch_warnings():
+        # holdout: samples never in a test set have no probabilities (NaN rows)
+        warnings.simplefilter("ignore", RuntimeWarning)
+        proba = np.column_stack(
+            [np.nanmean(np.array(by_class[k], dtype=float), axis=0)
+             for k in sorted(by_class)]
+        )
     # Renormalize: roc_auc_score (multiclass) requires rows summing to 1, which
     # rounded values re-read from a predictions file may not do exactly.
     return proba / proba.sum(axis=1, keepdims=True)
@@ -197,76 +268,122 @@ def _roc_auc(
     )
 
 
+def _metrics(
+    task: str, x: np.ndarray, y: np.ndarray, proba: Optional[np.ndarray] = None
+) -> Dict[str, float]:
+    if task == "R":
+        return {"R2": r2(x, y), "RMSE": rmse(x, y), "MAE": mae(x, y)}
+    if task != "C":
+        raise ValueError("Unknown task type")
+    n_classes = len(set(x))
+    if n_classes < 2:
+        raise ValueError("Only one class among the predicted samples")
+    y = np.asarray(y).astype(np.asarray(x).dtype)
+    return {
+        "ROC_AUC": _roc_auc(x, y, proba, n_classes),
+        "ACC": accuracy_score(x, y),
+        "BAC": balanced_accuracy_score(x, y),
+        "F1": f1_score(x, y, average="binary" if n_classes == 2 else "macro"),
+        "MCC": matthews_corrcoef(x, y),
+    }
+
+
+def _fold_metrics(
+    task: str, x: np.ndarray, y: np.ndarray, proba: Optional[np.ndarray],
+    n_classes: int,
+) -> Dict[str, float]:
+    """
+    Statistics of one fold. A metric that is undefined for the fold (e.g. ROC
+    AUC when its test set holds a single class) is NaN instead of an error.
+    """
+    if task == "R":
+        funcs: Dict[str, Any] = {"R2": r2, "RMSE": rmse, "MAE": mae}
+    else:
+        average = "binary" if n_classes == 2 else "macro"
+        funcs = {
+            "ROC_AUC": lambda a, b: _roc_auc(a, b, proba, n_classes),
+            "ACC": accuracy_score,
+            "BAC": balanced_accuracy_score,
+            "F1": lambda a, b: f1_score(a, b, average=average),
+            "MCC": matthews_corrcoef,
+        }
+    out = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for name, func in funcs.items():
+            try:
+                out[name] = float(func(x, y))
+            except ValueError:
+                out[name] = np.nan
+    return out
+
+
+def _majority_vote(preds: np.ndarray) -> np.ndarray:
+    """Row-wise most frequent label ignoring NaN; ties go to the smallest."""
+    labels = np.unique(preds[~np.isnan(preds)])
+    if len(labels) == 0:
+        return np.full(len(preds), np.nan)
+    counts = np.stack([(preds == lab).sum(axis=1) for lab in labels], axis=1)
+    vote = labels[counts.argmax(axis=1)].astype(float)
+    vote[counts.sum(axis=1) == 0] = np.nan
+    return vote
+
+
 def calculate_scores(task: str, obs: DataFrame, pred: DataFrame) -> DataFrame:
     """
-    Calculates CV statistics for every repeat and for the consensus of repeats.
+    Statistics per repeat, their mean (``<prop>.mean``) and the statistics of
+    the consensus of repeats (``<prop>.consensus``: mean prediction, or the
+    majority vote for classification).
 
-    For classification, ROC AUC uses the ``.predicted_prob.`` columns of
-    ``pred`` when present (consensus: probabilities averaged over repeats), and
-    the predicted labels otherwise. The consensus label is the majority vote.
+    Samples without a prediction in a repeat (NaN: holdout training samples)
+    are left out of that repeat's statistics; the consensus is computed over
+    the samples predicted at least once. For classification, ROC AUC uses the
+    ``.predicted_prob.`` columns of ``pred`` when present (consensus:
+    probabilities averaged over repeats), and the predicted labels otherwise.
     """
-
-    def create_row(
-        task: str,
-        stat_name: str,
-        x: pd.Series,
-        y: Any,
-        proba: Optional[np.ndarray] = None,
-    ) -> Dict[str, Union[str, float]]:
-        if task == "R":
-            return {
-                "stat": stat_name,
-                "R2": r2(x, y),
-                "RMSE": rmse(x, y),
-                "MAE": mae(x, y),
-            }
-        elif task == "C" and len(set(x)) >= 2:
-            n_classes = len(set(x))
-            average = "binary" if n_classes == 2 else "macro"
-            return {
-                "stat": stat_name,
-                "ROC_AUC": _roc_auc(x, y, proba, n_classes),
-                "ACC": accuracy_score(x, y),
-                "BAC": balanced_accuracy_score(x, y),
-                "F1": f1_score(x, y, average=average),
-                "MCC": matthews_corrcoef(x, y),
-            }
-        raise ValueError("Unknown task type")
-
     if task == "R":
-        score_df = pd.DataFrame(columns=["stat", "R2", "RMSE", "MAE"])
+        columns = ["stat", "R2", "RMSE", "MAE"]
     elif task == "C":
-        score_df = pd.DataFrame(columns=["stat", "ROC_AUC", "ACC", "BAC", "F1", "MCC"])
+        columns = ["stat", "ROC_AUC", "ACC", "BAC", "F1", "MCC"]
     else:
         raise ValueError("Unknown task type")
 
+    rows: List[Dict[str, Any]] = []
     for c in obs.columns:
-        preds_partial = pred[[d for d in pred.columns if c + ".predicted." in d]]
-        for p in preds_partial.columns:
+        x = obs[c].to_numpy()
+        pred_cols = [d for d in pred.columns if d.startswith(c + ".predicted.")]
+        per_repeat = []
+        for p in pred_cols:
+            values = pred[p].to_numpy(dtype=float)
+            mask = ~np.isnan(values)
             proba = None
             if task == "C":
                 proba = _class_probabilities(pred, c, p.rsplit(".repeat", 1)[-1])
-            added_row = create_row(task, p, obs[c], preds_partial[p], proba)
-            score_df = pd.concat(
-                [pd.DataFrame(added_row, index=[0]), score_df.loc[:]]
-            ).reset_index(drop=True)
+                proba = None if proba is None else proba[mask]
+            per_repeat.append(_metrics(task, x[mask], values[mask], proba))
+            rows.append({"stat": p, **per_repeat[-1]})
+
+        rows.append({
+            "stat": c + ".mean",
+            **{k: float(np.mean([m[k] for m in per_repeat])) for k in per_repeat[0]},
+        })
+
+        preds = pred[pred_cols].to_numpy(dtype=float)
         if task == "R":
-            added_row = create_row(
-                task, c + ".consensus", obs[c], preds_partial.mean(axis=1)
-            )
-        elif task == "C":
-            majority = mode(preds_partial.to_numpy(), axis=1, keepdims=False).mode
-            added_row = create_row(
-                task,
-                c + ".consensus",
-                obs[c],
-                majority,
-                _class_probabilities(pred, c),
-            )
-        score_df = pd.concat(
-            [pd.DataFrame(added_row, index=[0]), score_df.loc[:]]
-        ).reset_index(drop=True)
-    return score_df
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                consensus = np.nanmean(preds, axis=1)
+            proba = None
+        else:
+            consensus = _majority_vote(preds)
+            proba = _class_probabilities(pred, c)
+        mask = ~np.isnan(consensus)
+        rows.append({
+            "stat": c + ".consensus",
+            **_metrics(task, x[mask], consensus[mask],
+                       None if proba is None else proba[mask]),
+        })
+    return pd.DataFrame(rows, columns=columns)
 
 
 # --------------------------------------------------------------------------- #
@@ -284,6 +401,16 @@ def suggest_trial(
     return desc, scaling, params
 
 
+def build_pipeline(method: str, scaling: str, params: Dict[str, Any]) -> Pipeline:
+    """Scaling (optional) -> removal of constant descriptors -> model."""
+    steps: List[Tuple[str, Any]] = []
+    if scaling == "scaled":
+        steps.append(("scaler", MinMaxScaler()))
+    steps.append(("variance", VarianceThreshold()))
+    steps.append(("model", get_raw_model(method, params)))
+    return Pipeline(steps)
+
+
 def evaluate_trial(
     x_dict: Dict[str, Any],
     y: DataFrame,
@@ -291,97 +418,130 @@ def evaluate_trial(
     desc: str,
     scaling: str,
     params: Dict[str, Any],
-    cv_splits: int,
-    cv_repeats: int,
+    splits: Splits,
+    full_coverage: bool = True,
+    y_permutation: Optional[np.ndarray] = None,
+    structures: Optional[DataFrame] = None,
 ) -> Dict[str, Any]:
     """
-    Runs the repeated cross-validation and the fit for one set of parameters.
+    Validates one set of parameters on the given ``splits`` (repeats -> folds
+    of ``(train, test)`` indices, see :mod:`doptools.optimizer.validation`)
+    and fits it on all data. Scaling and the constant-descriptor filter are
+    fitted on the training part of each fold.
 
-    Returns a dictionary with the optimization ``score`` (mean consensus R2 for
-    regression, BAC for classification), the ``fit_score``, the statistics
-    table (``stats``) and the CV ``predictions`` table.
+    Returns a dictionary with the optimization ``score``, the ``fit_score``,
+    the statistics table (``stats``), the statistics of every fold of every
+    repeat (``fold_stats``: repeat, fold, n_train, n_test, metrics) and the
+    ``predictions`` table (NaN where a sample is not in the test set of a
+    repeat). The columns of ``structures`` (the structures of the samples, in
+    the same order as ``y``) are copied into the predictions table, so that
+    the predictions can be read without the input file. With
+    ``y_permutation``, the folds of the first repeat are run once
+    more on the permuted property and their statistics are added to ``stats``
+    after the fit (``y_randomization`` row). The score is R2 for
+    regression and BAC for classification, of the consensus of repeats if
+    every sample is predicted in every repeat (``full_coverage``, K-fold
+    types), otherwise the mean over repeats (holdout).
     """
-    res_pd = pd.DataFrame(columns=["data_index"])
-    res_pd["data_index"] = np.arange(1, len(y) + 1, step=1).astype(int)
-
     X = x_dict[desc]
     if issparse(X):
         X = X.toarray()
+    X = np.asarray(X, dtype=float)
+    y = y.iloc[:, [0]]
+    prop = y.columns[0]
+    classification = method.endswith("C")
 
-    if scaling == "scaled":
-        X = MinMaxScaler().fit_transform(X)
-
-    X = VarianceThreshold().fit_transform(X)
-
-    model = get_raw_model(method, params)
-
-    Y = np.array(y[y.columns[0]])
-    if method.endswith("C"):
+    Y = np.asarray(y[prop])
+    if classification:
         LE = LabelEncoder()
         Y = LE.fit_transform(Y)
+        n_classes = len(LE.classes_)
 
-    for r in range(cv_repeats):
-        Y = pd.Series(Y)
-        X, Y = shuffle(X, Y)
-        shuffle_indices = Y.index
-
-        preds = cross_val_predict(model, X, Y, cv=KFold(cv_splits))
-        if method.endswith("C"):
-            preds = LE.inverse_transform(preds)
-            preds_proba = cross_val_predict(
-                model, X, Y, cv=KFold(cv_splits), method="predict_proba"
+    res: Dict[str, Any] = {"data_index": np.arange(1, len(Y) + 1)}
+    if structures is not None:
+        if len(structures) != len(Y):
+            raise ValueError(
+                "{} structures for {} property values".format(len(structures), len(Y))
             )
-            for c in y.columns:
-                res_pd[c + ".observed"] = y[c]
-                res_pd[c + ".predicted.class.repeat" + str(r + 1)] = pd.Series(
-                    preds, index=shuffle_indices
-                ).sort_index()
-                for j in range(preds_proba.shape[1]):
-                    res_pd[
-                        c + ".predicted_prob.class_" + str(j) + ".repeat" + str(r + 1)
-                    ] = pd.Series(preds_proba[:, j], index=shuffle_indices).sort_index()
+        for col in structures.columns:
+            res[col] = structures[col].to_numpy()
+    res[prop + ".observed"] = y[prop].to_numpy()
+    fold_rows: List[Dict[str, Any]] = []
+    for r, folds in enumerate(splits):
+        rep = ".repeat" + str(r + 1)
+        pred = np.full(len(Y), np.nan)
+        proba = np.full((len(Y), n_classes), np.nan) if classification else None
+        for k, (train, test) in enumerate(folds):
+            model = build_pipeline(method, scaling, params).fit(X[train], Y[train])
+            pred[test] = model.predict(X[test])
+            fold_proba = None
+            if classification:
+                # a training fold may miss a class: its probability is 0
+                fold_proba = np.zeros((len(test), n_classes))
+                fold_proba[:, model.classes_] = model.predict_proba(X[test])
+                proba[test] = fold_proba
+            fold_rows.append({
+                "repeat": r + 1,
+                "fold": k + 1,
+                "n_train": len(train),
+                "n_test": len(test),
+                **_fold_metrics(method[-1], Y[test], pred[test], fold_proba,
+                                n_classes if classification else 0),
+            })
+        if classification:
+            labels = np.full(len(Y), np.nan)
+            known = ~np.isnan(pred)
+            labels[known] = LE.classes_[pred[known].astype(int)]
+            res[prop + ".predicted.class" + rep] = (
+                labels.astype(LE.classes_.dtype) if known.all() else labels
+            )
+            for j in range(n_classes):
+                res[prop + ".predicted_prob.class_" + str(j) + rep] = proba[:, j]
         else:
-            for c in y.columns:
-                res_pd[c + ".observed"] = y[c]
-                res_pd[c + ".predicted.repeat" + str(r + 1)] = pd.Series(
-                    preds, index=shuffle_indices
-                ).sort_index()
+            res[prop + ".predicted" + rep] = pred
+    res_pd = pd.DataFrame(res)
 
     score_df = calculate_scores(method[-1], y, res_pd)
 
-    model.fit(X, Y)
+    model = build_pipeline(method, scaling, params).fit(X, Y)
     fit_preds = model.predict(X)
-    if method.endswith("R"):
-        fit_scores: Dict[str, Union[str, float]] = {
-            "stat": "fit",
-            "R2": r2(Y, fit_preds),
-            "RMSE": rmse(Y, fit_preds),
-            "MAE": mae(Y, fit_preds),
-        }
-        fscore = fit_scores["R2"]
-    else:
-        n_classes = len(set(Y))
-        fit_scores = {
-            "stat": "fit",
-            "ROC_AUC": _roc_auc(Y, fit_preds, model.predict_proba(X), n_classes),
-            "ACC": accuracy_score(Y, fit_preds),
-            "BAC": balanced_accuracy_score(Y, fit_preds),
-            "F1": f1_score(
-                Y, fit_preds, average="binary" if n_classes == 2 else "macro"
-            ),
-            "MCC": matthews_corrcoef(Y, fit_preds),
-        }
+    if classification:
+        fit_scores = _metrics("C", Y, fit_preds, model.predict_proba(X))
         fscore = fit_scores["BAC"]
+    else:
+        fit_scores = _metrics("R", Y, fit_preds)
+        fscore = fit_scores["R2"]
+    extra_rows = [{"stat": "fit", **fit_scores}]
 
-    score_df = pd.concat([score_df, pd.DataFrame([fit_scores])], ignore_index=True)
+    if y_permutation is not None:
+        Y_rand = Y[y_permutation]
+        pred = np.full(len(Y), np.nan)
+        proba = np.full((len(Y), n_classes), np.nan) if classification else None
+        for train, test in splits[0]:
+            model = build_pipeline(method, scaling, params).fit(X[train], Y_rand[train])
+            pred[test] = model.predict(X[test])
+            if classification:
+                proba[test] = 0.0
+                proba[np.ix_(test, model.classes_)] = model.predict_proba(X[test])
+        known = ~np.isnan(pred)
+        extra_rows.append({
+            "stat": "y_randomization",
+            **_fold_metrics(method[-1], Y_rand[known], pred[known],
+                            None if proba is None else proba[known],
+                            n_classes if classification else 0),
+        })
 
-    consensus = score_df[score_df["stat"].str.contains("consensus")]
-    score = np.mean(consensus.R2 if method.endswith("R") else consensus.BAC)
+    score_df = pd.concat([score_df, pd.DataFrame(extra_rows)], ignore_index=True)
+
+    row = prop + (".consensus" if full_coverage else ".mean")
+    selected = score_df.loc[score_df["stat"] == row].iloc[0]
+    score = selected["BAC"] if classification else selected["R2"]
 
     return {
         "score": float(score),
         "fit_score": float(fscore),
         "stats": score_df,
+        "fold_stats": pd.DataFrame(fold_rows),
         "predictions": res_pd,
     }
 
@@ -393,6 +553,12 @@ def _trial_dir(outdir: str, number: int) -> str:
 def _write_trial_tables(outdir: str, number: int, result: Dict[str, Any]) -> None:
     result["stats"].to_csv(
         os.path.join(_trial_dir(outdir, number), "stats"),
+        sep=" ",
+        float_format="%.3f",
+        index=False,
+    )
+    result["fold_stats"].to_csv(
+        os.path.join(_trial_dir(outdir, number), "stats_per_fold"),
         sep=" ",
         float_format="%.3f",
         index=False,
@@ -410,8 +576,10 @@ def _worker_main(
     x_dict: Dict[str, Any],
     y: DataFrame,
     method: str,
-    cv_splits: int,
-    cv_repeats: int,
+    splits: Splits,
+    full_coverage: bool,
+    y_permutation: Optional[np.ndarray],
+    structures: Optional[DataFrame],
     outdir: str,
     write_output: bool,
     threads_per_job: int,
@@ -435,7 +603,8 @@ def _worker_main(
             number, desc, scaling, params = task
             try:
                 result = evaluate_trial(
-                    x_dict, y, method, desc, scaling, params, cv_splits, cv_repeats
+                    x_dict, y, method, desc, scaling, params, splits, full_coverage,
+                    y_permutation, structures,
                 )
                 if write_output:
                     _write_trial_tables(outdir, number, result)
@@ -512,7 +681,16 @@ class ParallelStudy:
         write_output: bool = True,
         threads_per_job: int = 1,
         seed: Optional[int] = None,
+        validation: Optional[Any] = None,
+        structures: Optional[DataFrame] = None,
     ) -> None:
+        if validation is None:
+            validation = KFoldValidation(
+                splits=cv_splits, repeats=cv_repeats, seed=seed
+            )
+            validation.check()
+        self.validation = validation
+        self.splits = validation.make_splits(y, method[-1])
         self.x_dict = x_dict
         self.y = y
         self.outdir = outdir
@@ -524,8 +702,6 @@ class ParallelStudy:
         self.desc_names = list(x_dict.keys())
         self.optimization_settings = {
             "ntrials": ntrials,
-            "cv_splits": cv_splits,
-            "cv_repeats": cv_repeats,
             "jobs": jobs,
             "timeout": tmout,
             "earlystop": list(earlystop),
@@ -534,8 +710,10 @@ class ParallelStudy:
             x_dict,
             y,
             method,
-            cv_splits,
-            cv_repeats,
+            self.splits,
+            validation.full_coverage,
+            validation.y_permutation(len(y)),
+            structures,
             outdir,
             write_output,
             threads_per_job,
@@ -576,8 +754,10 @@ class ParallelStudy:
                 "scaling": "scaled",
                 "method": "SVR",
                 "method_parameters": {"C": ..., "kernel": ..., "coef0": ...},
-                "optimization": {"ntrials": ..., "cv_splits": ..., "cv_repeats": ...,
-                                 "jobs": ..., "timeout": ..., "earlystop": [..., ...]},
+                "optimization": {"ntrials": ..., "jobs": ..., "timeout": ...,
+                                 "earlystop": [..., ...]},
+                "validation": {"strategy": "kfold", "splits": 5, "repeats": 1,
+                               "seed": 12345},
                 "results": {"status": "ok", "score": 0.85, "fit_score": 0.97,
                             "duration_s": 1.234}
             }
@@ -595,6 +775,7 @@ class ParallelStudy:
             "method": task.record["method"],
             "method_parameters": copy.deepcopy(task.params),
             "optimization": copy.deepcopy(self.optimization_settings),
+            "validation": asdict(self.validation),
             "results": {
                 "status": status,
                 "score": score,
@@ -681,6 +862,7 @@ class ParallelStudy:
             if not self.write_output:
                 self.results_detailed[number] = {
                     "score": payload["stats"],
+                    "fold_stats": payload["fold_stats"],
                     "predictions": payload["predictions"],
                 }
             self._write_tables()
@@ -716,6 +898,9 @@ class ParallelStudy:
     def run(self) -> "ParallelStudy":
         if self.write_output:
             os.makedirs(self.outdir, exist_ok=True)
+            split_table(self.splits).to_csv(
+                os.path.join(self.outdir, SPLITS_FILE), index=False
+            )
         ctx = mp.get_context()
         workers = [_Worker(ctx, self.worker_args) for _ in range(self.jobs)]
         launched = 0
@@ -804,6 +989,8 @@ def launch_study(
     write_output: bool = True,
     threads_per_job: int = 1,
     seed: Optional[int] = None,
+    validation: Optional[Any] = None,
+    structures: Optional[DataFrame] = None,
 ) -> Optional[Tuple[DataFrame, Dict[int, Any]]]:
     """
     Optimizes the descriptor space, scaling and ML hyperparameters.
@@ -815,10 +1002,20 @@ def launch_study(
     :param write_output: if True, results are written to ``outdir`` as they come
         (``trials.jsonl`` for every attempt, ``trials.all``/``trials.best`` and
         ``trial.N`` folders). If False nothing is written and
-        ``(results_table, {trial: {"score": stats, "predictions": preds}})`` is
+        ``(results_table, {trial: {"score": stats, "fold_stats": ...,
+        "predictions": preds}})`` is
         returned.
     :param threads_per_job: BLAS/OpenMP thread limit inside each worker.
-    :param seed: seed of the TPE sampler.
+    :param seed: seed of the TPE sampler (and of the K-fold splits when
+        ``validation`` is not given).
+    :param structures: the structures of the samples, in the same order as
+        ``y`` (:func:`collect_structures` reads them from the preparer's
+        structures file); their columns are copied into the predictions
+        tables.
+    :param validation: a validation strategy from
+        :mod:`doptools.optimizer.validation`; if given, ``cv_splits`` and
+        ``cv_repeats`` are ignored. Its splits are made once, so all trials are
+        validated on the same partitions (written to ``validation_splits.csv``).
     """
     runner = ParallelStudy(
         x_dict,
@@ -834,6 +1031,8 @@ def launch_study(
         write_output=write_output,
         threads_per_job=threads_per_job,
         seed=seed,
+        validation=validation,
+        structures=structures,
     ).run()
     if write_output:
         return None
@@ -842,8 +1041,11 @@ def launch_study(
 
 __all__ = [
     "ParallelStudy",
+    "build_pipeline",
     "calculate_scores",
     "collect_data",
+    "collect_structures",
     "evaluate_trial",
     "launch_study",
+    "structures_file",
 ]

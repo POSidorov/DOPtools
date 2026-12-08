@@ -57,11 +57,14 @@ def make_regression_plot(
     ax.set_title(title)
 
     if stats:
+        # holdout: samples never in a test set have no prediction (NaN)
+        mean_pred = b.mean(axis=1)
+        known = mean_pred.notna()
         textstr = "\n".join(
             [
-                "MAE(CV) = %.3f" % (mae(a, b.mean(axis=1)),),
-                "RMSE(CV) = %.3f" % (rmse(a, b.mean(axis=1)),),
-                "R2(CV) = %.3f" % (r2(a, b.mean(axis=1)),),
+                "MAE(CV) = %.3f" % (mae(a[known], mean_pred[known]),),
+                "RMSE(CV) = %.3f" % (rmse(a[known], mean_pred[known]),),
+                "R2(CV) = %.3f" % (r2(a[known], mean_pred[known]),),
             ]
         )
         ax.text(
@@ -96,13 +99,14 @@ def prepare_classification_plot(
     roc_repeats = {}
     for col in pos_probas.columns:
         repeat = col.split("repeat")[-1]
+        known = pos_probas[col].notna().values  # holdout: test samples only
         if set(true_val) == set([0, 1]) or set(true_val) == set([-1, 1]):
             fpr, tpr, _ = roc_curve(
-                true_val, pos_probas[col].values
+                true_val[known], pos_probas[col].values[known]
             )  # , pos_label=pos_class)
         else:
             fpr, tpr, _ = roc_curve(
-                true_val, pos_probas[col].values, pos_label=pos_class
+                true_val[known], pos_probas[col].values[known], pos_label=pos_class
             )
         roc_repeats[repeat] = {"fpr": fpr, "tpr": tpr, "auc": auc(fpr, tpr)}
 

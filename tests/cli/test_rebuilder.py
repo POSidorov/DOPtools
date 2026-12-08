@@ -52,7 +52,8 @@ def workspace(tmp_path_factory) -> Path:
 
     ydf = pd.DataFrame({PROP: y})
     for method in ("SVR", "RFR"):
-        launch_study(x_dict, ydf, str(root / method), method, 4, 3, 1, 2, 60, (0, 1))
+        launch_study(x_dict, ydf, str(root / method), method, 4, 3, 1, 2, 60, (0, 1),
+                     seed=0)
     return root
 
 
@@ -91,9 +92,9 @@ def test_rebuild_uses_the_best_trial_parameters(workspace, source) -> None:
 
 def test_ensemble_across_methods_train_and_apply(workspace) -> None:
     reb = Rebuilder(folders=[str(workspace / "SVR"), str(workspace / "RFR")],
-                    desc_folder=str(workspace / "desc"), ensemble=4,
+                    desc_folder=str(workspace / "desc"), ensemble=8,
                     score_threshold=NO_THRESHOLD)
-    reb.rebuild()
+    reb.rebuild()  # all 4 + 4 trials, so both methods are in
     assert isinstance(reb.model, ConsensusModel)
     kinds = {type(p[-1]) for p in reb.model.pipelines}
     assert kinds == {SVR, RandomForestRegressor}
