@@ -1,0 +1,14 @@
+{
+  "data": {"folder": "output", "format": "svm"},
+  "output": {"folder": "optimization_SVR"},
+  "method": "SVR",
+  "optimization": {
+    "ntrials": 200,
+    "jobs": 4,
+    "timeout": 120,
+    "threads_per_job": 1,
+    "seed": 42,
+    "earlystop": {"patience": 50, "leaders": 5}
+  },
+  "validation": {"strategy": "kfold", "splits": 5, "repeats": 3}
+}

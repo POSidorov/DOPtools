@@ -1,22 +1,70 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "doptools"
-requires-python = ">=3.9"
-description = "A short description of your ML/Chemistry library"
+version = "2.0"
+description = "A package for calculation of molecular descriptors in Scikit-Learn compatible way and model optimization"
+readme = "README.rst"
+license = "LGPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "Dr. Pavel Sidorov", email = "pavel.o.sidorov@gmail.com" }]
+# chython 2 requires Python >= 3.10
+requires-python = ">=3.10"
+classifiers = [
+    "Environment :: Plugins",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
 dependencies = [
-    "numpy>=2.4",
-    "scikit-learn>=1.7",
-    'pandas>=2.1', 
-    'scipy>=1.7', 
-    'matplotlib>=3.4', 
-    'tqdm>=4.66.3',
-    'ipython>=7.22', 
-    'optuna>=3.5', 
-    'timeout-decorator==0.5', 
-    'xlwt>=1.3', 
-    'xlrd>=2.0', 
-    'openpyxl>=3.1', 
-    'pillow>=11.2.1',
-    "chython @ git+https://github.com/chython/chython.git@2.18?rev_type=tag"]
+    # 2.3 is the first chython 2 release on PyPI; the stereo code needs chython 2.
+    # The racer extra provides the 2D layout used by ColorAtom drawings.
+    "chython[racer-default]>=2.3,<3",
+    "rdkit>=2023.09.2",
+    "numpy>=1.25",
+    "scipy>=1.10",  # scipy.stats.mode(..., keepdims=False).mode
+    "pandas>=2.1",  # DataFrame.map
+    "scikit-learn>=1.5",
+    "xgboost>=2.0",
+    "optuna>=3.5",
+    "threadpoolctl>=3.1",
+    "matplotlib>=3.5",
+    "ipython>=7.22",  # IPython.display.HTML in ColorAtom
+    "tqdm>=4.66.3",
+    "xlrd>=2.0",  # pandas.read_excel for .xls
+    "openpyxl>=3.1",  # pandas.read_excel for .xlsx
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pyyaml", "pre-commit"]
+
+[project.urls]
+Homepage = "https://github.com/POSidorov/DOPtools"
+
+[project.scripts]
+launch_preparer = "doptools.cli.launch_preparer:launch_preparer"
+launch_optimizer = "doptools.cli.launch_optimizer:launch_optimizer"
+plotter = "doptools.cli.plotter:plotter"
+rebuilder = "doptools.cli.rebuilder:rebuilder"
+# Back compatibility - commands with .py
+"launch_preparer.py" = "doptools.cli.launch_preparer:launch_preparer"
+"launch_optimizer.py" = "doptools.cli.launch_optimizer:launch_optimizer"
+"plotter.py" = "doptools.cli.plotter:plotter"
+"rebuilder.py" = "doptools.cli.rebuilder:rebuilder"
+
+[tool.setuptools.packages.find]
+include = ["doptools*"]
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
@@ -25,3 +73,9 @@ platforms = ["linux-64", "osx-arm64", "osx-64", "win-64"]
 [tool.pixi.dependencies]
 rdkit = ">=2026.03"
 py-xgboost = ">=3"
+
+[tool.pixi.pypi-dependencies]
+# chython publishes no sdist and macOS wheels for arm64 only, so pixi builds it
+# from source to cover all platforms above (osx-64 included). Overrides the
+# chython requirement of [project] for the pixi environment only.
+chython = { git = "https://github.com/chython/chython.git", tag = "2.18", extras = ["racer-default"] }
